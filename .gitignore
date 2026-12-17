@@ -1,0 +1,17 @@
+.venv/
+.tmp/
+__pycache__/
+models/
+subjects/
+tests/_synthetic/
+*.blend1
+third_party/
+tests/__pycache__/
+*.pt
+*.npz
+*.mp4
+*.mkv
+*.safetensors
+*.onnx
+*.tflite
+*.task

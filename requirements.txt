@@ -1,0 +1,15 @@
+# Install PyTorch with CUDA first (Windows PyPI wheels are CPU-only):
+#   pip install torch==2.14.1+cu130 torchvision==0.29.1+cu130 --index-url https://download.pytorch.org/whl/cu130
+# then:  pip install -r requirements.txt
+ultralytics==8.4.244
+mediapipe==1.4.0
+opencv-contrib-python==5.1.0.95
+numpy==2.4.6
+scipy==1.17.1
+anthropic==2.22.0
+pydantic==2.14.4
+xatlas==0.0.11
+einops==0.8.2
+roma==1.8.1
+smplx==0.1.28
+trimesh==5.2.5

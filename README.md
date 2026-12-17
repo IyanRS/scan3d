@@ -1,0 +1,130 @@
+# scan3d: an unclothed 3D body and a hair description from ordinary videos
+
+Feed it any number of everyday videos in which a person appears. It:
+
+1. **Finds the person** in each video. It tracks everyone and recognises the target by face (OpenCV YuNet + SFace). Once a track is recognised, every frame of it is used, back views included. Each new video adds confirmed faces to the person's gallery, so recognition improves over time.
+2. **Estimates the body under the clothes** as one SMPL-X shape shared across all frames:
+   - visible skin (face, arms, legs) must be covered by the body;
+   - the body must stay inside the silhouette, because clothes and hair only make it bigger;
+   - clothing may stand off the body by about 3 cm at most (adjustable);
+   - joints must match MediaPipe's 2D and 3D landmarks.
+
+   Each `fit` warm-starts from the previous one, so the shape keeps improving as videos are added.
+3. **Describes the hair** in numbers a script can use: where it ends relative to the shoulders, width, fringe, crown coverage and colour, measured from hair masks. Optionally, Claude also describes texture, style, parting and fringe type.
+4. **Builds it in Blender**: a rigged body (55-joint armature, skinned) plus a starter hair groom (real hair curves you can sculpt) with a Principled Hair material.
+
+The output body has no clothes and no hair, ready for clothing in Blender, Marvelous Designer and similar tools.
+
+## Setup (once)
+
+The `.venv` is already created with CUDA PyTorch. On a fresh machine:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install torch==2.14.1+cu130 torchvision==0.29.1+cu130 --index-url https://download.pytorch.org/whl/cu130
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+If drive C is short on space, set `$env:TMP` to a folder on D before installing.
+
+1. **Download the detector and segmenter weights** (about 70 MB, from Google's MediaPipe storage and OpenCV's model zoo):
+   ```powershell
+   .\.venv\Scripts\python.exe -m scan3d setup
+   ```
+   The YOLO person tracker (about 25 MB) downloads itself the first time you run `add`.
+2. **Get the SMPL-X body model.** This takes a free registration, so it can't be downloaded automatically. Register at <https://smpl-x.is.tue.mpg.de>, download "SMPL-X v1.1 (NPZ)", and copy `SMPLX_NEUTRAL.npz` (optionally also `SMPLX_MALE.npz` and `SMPLX_FEMALE.npz`) into `models\smplx\`.
+
+## Use
+
+```powershell
+# 1. Teach it who the person is: a few clear face photos...
+.\.venv\Scripts\python.exe -m scan3d enroll alex --photos face1.jpg face2.jpg
+#    ...or pick them out of a video: this writes subjects\alex\enroll_candidates.jpg
+.\.venv\Scripts\python.exe -m scan3d enroll alex --video clip.mp4
+.\.venv\Scripts\python.exe -m scan3d enroll alex --video clip.mp4 --pick 3
+
+# 2. Add videos, fit, analyse hair, export: run this again whenever you have more videos
+.\.venv\Scripts\python.exe -m scan3d update alex D:\videos\a.mp4 D:\videos\b.mp4 --height 178
+
+# 3. Open the result in Blender (also saved as subjects\alex\export\scan.blend)
+.\.venv\Scripts\python.exe -m scan3d blender alex
+```
+
+You can also run the steps one at a time: `add`, `fit`, `hair [--describe]`, `export`. Add `--help` to any command for its options.
+
+### Outputs (`subjects\<name>\`)
+
+| File | What it is |
+|---|---|
+| `fit_preview.jpg` | The fitted body (yellow dots) over sample frames: check this first |
+| `fit_summary.json` | Frames used, estimated height, keypoint error |
+| `export\body.obj` | The body mesh in T-pose, in metres, Y up |
+| `export\body.npz` | Mesh, joints, skin weights and betas (read by the Blender script) |
+| `export\measurements.json` | Height, shoulder width, inseam, chest, waist and hips |
+| `hair.json` | Raw hair measurements, Claude's description, and the `groom` parameters the Blender script uses. Edit `groom` and re-run `blender` to iterate |
+| `hair_crops\` | Head-and-shoulders crops with hair masks |
+
+## Getting good results
+
+- **Give `--height`** if you know it. A single camera can't see absolute scale (a bigger person farther away looks identical), so without it the height is a statistical guess. Proportions are measured either way.
+- **Variety beats quantity.** Front, side and back views, some skin (short sleeves, shorts) and fitted clothing constrain the shape most. Baggy clothes only give an upper bound: raise `--clothes-slack` (in cm) for them.
+- **Unknown lens.** `--focal` is the focal length divided by the longest image side. The default 0.9 fits typical phone main cameras; use about 1.5 or more for zoomed shots.
+- **Male and female models.** `--gender male|female` uses the gendered SMPL-X model if you downloaded it; it's usually more accurate than neutral.
+
+## Hair
+
+`hair` always measures from the masks. `hair --describe` also sends up to six head crops to Claude (claude-opus-5-5) for texture, style, parting and fringe type. The images go to the Anthropic API, so only use it with that person's consent.
+
+To sign in for `--describe`, run this in your own terminal:
+
+```powershell
+ant auth login   # or set ANTHROPIC_API_KEY
+```
+
+This uses a Claude Console account, which is separate from claude.ai, and usage is billed to that Console organisation. If Claude Code warns that its own login is expiring, run `/login` there first. Otherwise Claude Code may switch to this sign-in and bill that organisation.
+
+The Blender script turns the `groom` block into about 4,000 guide strands:
+- lengths are set so strands end at the measured height below the shoulders;
+- a parting sets the flow direction, and the fringe gets its own length and direction;
+- texture adds waves or helical curls;
+- ponytail and bun use a tie point;
+- strands collide with the head and body.
+
+Treat it as a starting groom. In Blender, add the *Interpolate Hair Curves* node from the Essentials hair assets for density, then use the hair Sculpt tools. Braids, locs and afro are approximated and flagged.
+
+## How it works
+
+```
+video ─► YOLO-seg + ByteTrack ─► face match per track ─► target frames
+      ─► MediaPipe pose (33 2D + 3D landmarks) + multi-class segmentation (hair/skin/clothes)
+      ─► subjects/<name>/obs/<video>.npz   (one file per video; re-used by every fit)
+fit   ─► SMPL-X shape (shared) + pose per frame, optimised on the GPU
+hair  ─► measurements from hair masks (+ optional Claude description) ─► hair.json
+```
+
+The code lives in `scan3d/`: `observe.py` (perception), `identity.py`, `body_model.py` (a minimal SMPL-X), `body_fit.py`, `hair.py`, `export.py`, and `blender/import_scan.py`.
+
+## Test without SMPL-X or videos
+
+```powershell
+.\.venv\Scripts\python.exe tests\synthetic.py --blender
+```
+
+This builds a stand-in capsule body and renders synthetic observations of it (with clothes and hair enlarging the silhouette) from random poses and views. It then runs the real fit, hair, export and Blender steps and checks that the hidden body shape is recovered.
+
+## Limitations
+
+- Body detail is limited to what SMPL-X can express: no individual muscle definition. Faces are generic SMPL-X faces.
+- The segmentation model was trained on selfies. On small, full-body people it is coarse, which mostly affects hair width and fringe detection.
+- This is a single camera, so depth is inferred. Long videos of one pose add little; new viewpoints add a lot.
+
+## Licences and consent
+
+- Not included in this repository: third-party code (`third_party/`), model weights (`models/`), the SMPL-X body model and any footage or data of a person (`subjects/`). Get each from its source under its own licence:
+  - SMPL-X (smpl-x.is.tue.mpg.de) is for non-commercial research use only.
+  - Multi-HMR (github.com/naver/multi-hmr, into `third_party/multi-hmr`) is under NAVER's non-commercial licence.
+  - DINOv2 code (github.com/facebookresearch/dinov2, into `third_party/dinov2`) is Apache-2.0.
+  - Sapiens 2 weights are under Meta's Sapiens licence, which forbids deepfakes and identification/re-identification uses.
+- Ultralytics YOLO is AGPL-3.0.
+- MediaPipe and OpenCV models are Apache-2.0.
+- Building someone's 3D likeness and recognising them across videos is biometric processing. Use it on yourself or people who agreed to it.

@@ -1,0 +1,282 @@
+﻿"""Command line: python -m scan3d <command> ...
+
+  setup                      download the small detector/segmenter weights
+  enroll NAME --photos ...   teach the tool who NAME is from face photos
+  enroll NAME --video V      list the people in a video (writes a contact sheet)
+  enroll NAME --video V --pick 2 5   ...and pick which tracks are NAME
+  add NAME VIDEO...          extract observations of NAME from videos
+  fit NAME                   (re)fit the body shape to all observations
+  hair NAME [--describe]     measure (and optionally have Claude describe) the hair
+  export NAME                write body.npz / body.obj / measurements / hair.json
+  update NAME VIDEO...       add + fit + hair + export in one go
+  blender NAME               open Blender and build the body + hair groom
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+from .paths import DOWNLOADS, MODELS, ROOT, SMPLX_DIR, subject_dir
+
+DEFAULT_BLENDER = r"D:\SteamLibrary\steamapps\common\Blender\blender.exe"
+
+
+def cmd_setup(a):
+    MODELS.mkdir(exist_ok=True)
+    SMPLX_DIR.mkdir(exist_ok=True)
+    for name, (url, min_size) in DOWNLOADS.items():
+        p = MODELS / name
+        if p.exists() and p.stat().st_size >= min_size:
+            print(f"ok       {name}")
+            continue
+        print(f"download {name}")
+        tmp = p.with_suffix(p.suffix + ".part")
+        urllib.request.urlretrieve(url, tmp)
+        if tmp.stat().st_size < min_size:
+            tmp.unlink()
+            raise RuntimeError(f"{name}: download too small, URL may have changed: {url}")
+        tmp.replace(p)
+    have = sorted(x.name for x in SMPLX_DIR.glob("SMPLX_*.npz"))
+    print(f"SMPL-X models in {SMPLX_DIR}: {have or 'NONE - see README (needs free registration)'}")
+    print("YOLO weights download automatically the first time you run `add`.")
+
+
+def cmd_enroll(a):
+    from .identity import FaceEmbedder, Gallery
+    import cv2
+    subj = subject_dir(a.name)
+    gal = Gallery(subj / "gallery.npy")
+    if a.photos:
+        fe = FaceEmbedder()
+        added = []
+        for p in a.photos:
+            img = cv2.imread(str(p))
+            fs = fe.faces(img) if img is not None else []
+            if not fs:
+                print(f"{p}: no face found")
+                continue
+            r, emb = max(fs, key=lambda t: t[0][2] * t[0][3])
+            added.append(emb)
+            print(f"{p}: face {int(r[2])}px")
+        if added:
+            gal.add(np.stack(added)); gal.save()
+        print(f"gallery now has {len(gal)} faces")
+        return
+    if not a.video:
+        sys.exit("enroll needs --photos or --video")
+    cand = subj / "enroll_candidates.npz"
+    if a.pick:
+        d = np.load(cand, allow_pickle=True)
+        clusters = d["clusters"].item()
+        for c in a.pick:
+            if c not in clusters:
+                sys.exit(f"no cluster {c}; candidates: {sorted(clusters)}")
+            gal.add(np.stack(clusters[c]))
+        gal.save()
+        # everyone not picked is "someone else": it lets close calls be decided
+        from .identity import Others
+        oth = Others(subj / "others.npz")
+        for c, embs in clusters.items():
+            if c not in a.pick and len(embs) >= 5:
+                oth.add(np.stack(embs), gallery=gal)
+        oth.save()
+        print(f"gallery now has {len(gal)} faces; {len(np.unique(oth.labels))} other people known")
+        return
+    from .observe import Detectors, track_video
+    det = Detectors()
+    tr = track_video(det, Path(a.video), sample_fps=4, keep_masks=False)
+    faces = {t: v for t, v in tr["faces"].items() if len(v) >= 2}
+    if not faces:
+        sys.exit("no faces found in that video")
+    # Camera cuts split one person into many tracks: group tracks by face.
+    clusters = []  # [sum_embedding, [track ids], [embeddings]]
+    for t in sorted(faces, key=lambda t: -len(faces[t])):
+        e = np.mean(faces[t], 0)
+        e /= np.linalg.norm(e)
+        best, sim = None, 0.45
+        for c in clusters:
+            s = float(e @ (c[0] / np.linalg.norm(c[0])))
+            if s > sim:
+                best, sim = c, s
+        if best is None:
+            clusters.append([e.copy(), [t], list(faces[t])])
+        else:
+            best[0] += e; best[1].append(t); best[2] += faces[t]
+    clusters.sort(key=lambda c: -len(c[2]))
+    clusters = clusters[:12]
+    rows = []
+    for k, (_, tids, embs) in enumerate(clusters):
+        tids = sorted(tids, key=lambda t: -len(faces[t]))[:6]
+        tiles = [cv2.resize(tr["thumbs"][t], (128, 128)) for t in tids]
+        tiles += [np.zeros((128, 128, 3), np.uint8)] * (6 - len(tiles))
+        label = np.zeros((128, 150, 3), np.uint8)
+        cv2.putText(label, f"#{k}", (8, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 255, 255), 3)
+        cv2.putText(label, f"{len(embs)} faces", (8, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+        cv2.putText(label, f"{len(clusters[k][1])} shots", (8, 110), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1)
+        rows.append(np.hstack([label] + tiles))
+    cv2.imwrite(str(subj / "enroll_candidates.jpg"), np.vstack(rows))
+    np.savez(cand, clusters=np.array({k: c[2] for k, c in enumerate(clusters)}, dtype=object))
+    print(f"wrote {subj / 'enroll_candidates.jpg'} ({len(clusters)} people)")
+    print(f"then: python -m scan3d enroll {a.name} --video \"{a.video}\" --pick <# numbers>")
+
+
+def cmd_add(a):
+    from .observe import Detectors, observe_video
+    det = Detectors()
+    subj = subject_dir(a.name)
+    for v in a.videos:
+        observe_video(det, Path(v), subj, sample_fps=a.sample_fps, max_frames=a.max_frames,
+                      force=a.force)
+
+
+def cmd_fit(a):
+    from .body_fit import run_fit
+    run_fit(subject_dir(a.name), gender=a.gender, height_cm=a.height, focal_mult=a.focal,
+            iters=a.iters, clothes_slack_cm=a.clothes_slack, detail_iters=a.detail_iters)
+
+
+def cmd_hmr(a):
+    from .hmr import run_hmr
+    run_hmr(subject_dir(a.name))
+
+
+def cmd_sapiens(a):
+    from .sapiens import run_sapiens
+    run_sapiens(subject_dir(a.name))
+
+
+def cmd_camera(a):
+    from .sapiens import run_sapiens
+    from .camera import run_camera
+    sub = subject_dir(a.name)
+    obs = {f.stem for f in (sub / "obs").glob("*.npz")}
+    done = {f.stem for f in (sub / "sapiens").glob("*.npz")} if (sub / "sapiens").exists() else set()
+    if obs - done:
+        run_sapiens(sub)
+    run_camera(sub)
+
+
+def cmd_scene(a):
+    from .scene import run_scene
+    run_scene(subject_dir(a.name))
+
+
+def cmd_register(a):
+    from .sapiens import run_sapiens
+    from .register import run_register
+    sub = subject_dir(a.name)
+    obs = {f.stem for f in (sub / "obs").glob("*.npz")}
+    done = {f.stem for f in (sub / "sapiens").glob("*.npz")} if (sub / "sapiens").exists() else set()
+    if obs - done:
+        run_sapiens(sub)
+    from .scene import run_scene
+    run_scene(sub)
+    run_register(sub)
+
+
+def cmd_hair(a):
+    from .hair import run_hair
+    run_hair(subject_dir(a.name), describe=a.describe)
+
+
+def cmd_export(a):
+    from .export import run_export
+    run_export(subject_dir(a.name))
+
+
+def cmd_texture(a):
+    from .texture import run_texture
+    run_texture(subject_dir(a.name))
+
+
+def cmd_update(a):
+    cmd_add(a)
+    from .paths import MODELS
+    if (MODELS / "multihmr" / "multiHMR_896_L.pt").exists():
+        cmd_hmr(a)
+    if (MODELS / "sapiens2" / "pointmap").exists() and (MODELS / "sapiens2" / "seg").exists():
+        cmd_camera(a)
+    cmd_fit(a)
+    if (MODELS / "sapiens2" / "normal").exists() and (MODELS / "sapiens2" / "pose").exists():
+        cmd_register(a)
+    cmd_hair(a)
+    cmd_export(a)
+    cmd_texture(a)
+
+
+def cmd_blender(a):
+    exp = subject_dir(a.name) / "export"
+    if not (exp / "body.npz").exists():
+        sys.exit("run `export` first")
+    script = ROOT / "blender" / "import_scan.py"
+    subprocess.Popen([a.blender, "--python", str(script), "--", str(exp)])
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="scan3d", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("setup").set_defaults(fn=cmd_setup)
+
+    e = sub.add_parser("enroll")
+    e.add_argument("name")
+    e.add_argument("--photos", nargs="+")
+    e.add_argument("--video")
+    e.add_argument("--pick", nargs="+", type=int)
+    e.set_defaults(fn=cmd_enroll)
+
+    def add_args(s):
+        s.add_argument("videos", nargs="+")
+        s.add_argument("--sample-fps", type=float, default=3.0)
+        s.add_argument("--max-frames", type=int, default=150, help="per video")
+        s.add_argument("--force", action="store_true", help="re-process known videos")
+
+    def fit_args(s):
+        s.add_argument("--height", type=float, help="known height in cm (fixes absolute scale)")
+        s.add_argument("--gender", default="neutral", choices=["neutral", "male", "female"])
+        s.add_argument("--detail-iters", type=int, default=0,
+                       help="EXPERIMENTAL outline-only per-vertex detail (distorts shape; off by default)")
+        s.add_argument("--focal", type=float, default=0.9,
+                       help="focal length / longest image side (phone main camera ~0.75-0.9)")
+        s.add_argument("--iters", type=int, default=400)
+        s.add_argument("--clothes-slack", type=float, default=3.0,
+                       help="how far (cm) clothing may stand off the body; raise for baggy clothes")
+
+    s = sub.add_parser("add"); s.add_argument("name"); add_args(s); s.set_defaults(fn=cmd_add)
+    s = sub.add_parser("hmr", help="learned per-frame body estimates (Multi-HMR) to start the fit from")
+    s.add_argument("name"); s.set_defaults(fn=cmd_hmr)
+    s = sub.add_parser("sapiens", help="per-frame body-part labels and surface normals (Sapiens 2)")
+    s.add_argument("name"); s.set_defaults(fn=cmd_sapiens)
+    s = sub.add_parser("scene", help="find held objects (guitar, mic) and cross-fade frames")
+    s.add_argument("name"); s.set_defaults(fn=cmd_scene)
+    s = sub.add_parser("camera", help="estimate each frame's zoom (focal length) with Sapiens 2")
+    s.add_argument("name"); s.set_defaults(fn=cmd_camera)
+    s = sub.add_parser("register", help="refine every frame's pose against Sapiens 2 (sharper textures)")
+    s.add_argument("name"); s.set_defaults(fn=cmd_register)
+    s = sub.add_parser("fit"); s.add_argument("name"); fit_args(s); s.set_defaults(fn=cmd_fit)
+    s = sub.add_parser("hair"); s.add_argument("name")
+    s.add_argument("--describe", action="store_true",
+                   help="send a few head crops to Claude for a style description")
+    s.set_defaults(fn=cmd_hair)
+    s = sub.add_parser("export"); s.add_argument("name"); s.set_defaults(fn=cmd_export)
+    s = sub.add_parser("texture", help="bake a skin texture from the video frames")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_texture)
+    s = sub.add_parser("update"); s.add_argument("name"); add_args(s); fit_args(s)
+    s.add_argument("--describe", action="store_true")
+    s.set_defaults(fn=cmd_update)
+    s = sub.add_parser("blender"); s.add_argument("name")
+    s.add_argument("--blender", default=DEFAULT_BLENDER)
+    s.set_defaults(fn=cmd_blender)
+    a = p.parse_args(argv)
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
