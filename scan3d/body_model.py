@@ -1,7 +1,8 @@
 """Minimal SMPL-X body model (linear blend skinning) in PyTorch.
 
-Only what this project needs: shape (betas) + body pose. Hands, jaw, eyes and
-facial expression stay at zero. Reads the official SMPLX_*.npz files directly,
+Only what this project needs: shape (betas), body pose, hands, jaw and eyes
+(`extra`) and facial expression (`expr`, the first NUM_EXPR SMPL-X expression
+components). Reads the official SMPLX_*.npz files directly,
 so the `smplx` pip package is not required.
 
 Coordinates: SMPL-X convention, metres, Y up, the body faces +Z, the person's
@@ -52,6 +53,9 @@ class BodyOutput:
     landmarks: torch.Tensor  # (B, L, 3) named surface points, see LANDMARKS
 
 
+NUM_EXPR = 50          # SMPL-X ships 100; the first 50 carry nearly all the variation
+
+
 class SMPLXLite(torch.nn.Module):
     LANDMARKS = ["nose", "left_ear", "right_ear", "left_heel", "right_heel",
                  "left_toe", "right_toe", "head_top"]
@@ -70,6 +74,10 @@ class SMPLXLite(torch.nn.Module):
         self.register_buffer("v_template", v_template)
         self.register_buffer("shapedirs", shapedirs)
         self.register_buffer("posedirs", posedirs)
+        full = np.asarray(d["shapedirs"])
+        nexp = min(NUM_EXPR, max(full.shape[-1] - 300, 0))
+        self.num_expr = nexp
+        self.register_buffer("exprdirs", f32(full[:, :, 300:300 + nexp]))   # (V,3,ne)
         self.register_buffer("J_regressor", f32(d["J_regressor"]))      # (55,V)
         self.register_buffer("weights", f32(d["weights"]))              # (V,55)
         self.faces = np.asarray(d["f"], dtype=np.int64)
@@ -115,17 +123,23 @@ class SMPLXLite(torch.nn.Module):
         return v, j
 
     def forward(self, betas, global_orient, body_pose, transl=None, extra=None,
-                offsets=None) -> BodyOutput:
+                offsets=None, expr=None) -> BodyOutput:
         """betas (B,nb); global_orient (B,3); body_pose (B,21,3); transl (B,3);
         extra (B,33,3): jaw, left eye, right eye, left hand (15), right hand (15),
         flat-hand convention (zeros = open flat hands); offsets (V,3) or (B,V,3):
-        personal detail added to the rest mesh after the skeleton is placed."""
+        personal detail added to the rest mesh after the skeleton is placed;
+        expr (B,ne): facial expression (moves face vertices, not the skeleton)."""
         B = global_orient.shape[0]
         if betas.shape[0] == 1 and B > 1:
             betas = betas.expand(B, -1)
         v_shaped, j_rest = self.shaped(betas)
         if offsets is not None:
             v_shaped = v_shaped + offsets
+        if expr is not None and self.num_expr:
+            e = expr[:, :self.num_expr].to(v_shaped.dtype)
+            if e.shape[0] == 1 and B > 1:
+                e = e.expand(B, -1)
+            v_shaped = v_shaped + torch.einsum("bk,vck->bvc", e, self.exprdirs)
         if extra is None:
             rest = torch.zeros(B, self.num_joints - 1 - NUM_BODY_JOINTS, 3,
                                dtype=body_pose.dtype, device=body_pose.device)

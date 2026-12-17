@@ -59,6 +59,10 @@ INSIDE_W = 5.0           # the body must not swell past the person to cover skin
 N_SKIN = 600              # skin pixels sampled per frame for the cover term
 OUT_SCALE = 3.0           # px, robust scale of the outline terms
 MIN_SKIN_COV, MAX_MISSED, MIN_INSIDE = 0.5, 3.0, 0.5   # frame rejection after registration
+FACE_W = 0.5          # weight of each face landmark (there are ~25)
+FACE_SIGMA = 0.03     # face landmark scale, as a fraction of the face's height in the picture
+FACE_TERM_W = 1.0
+EXPR_W = 0.005        # pull of the expression toward neutral (units: SMPL-X expression std)
 VSTRIDE = 2               # every 2nd vertex projected for the outline terms
 
 
@@ -93,6 +97,14 @@ def kp_targets(model: SMPLXLite):
     # mouth opening: inner edges of the lips on the midline (fixed SMPL-X topology)
     out.append((KP["center_of_upper_inner_lip"], "vertex", 8977, 1.0))
     out.append((KP["center_of_lower_inner_lip"], "vertex", 8953, 1.0))
+    # face: brows, eyelids, nose, lips (SMPL-X face landmarks matched by name) drive the expression
+    from .face_corr import face_pairs
+    from .paths import smplx_path
+    have = {o[0] for o in out}
+    gender = getattr(model, "gender", "neutral")
+    for s_idx, vid in face_pairs(smplx_path(gender), v):
+        if s_idx not in have:
+            out.append((s_idx, "vertex", vid, FACE_W))
     return out
 
 
@@ -186,6 +198,7 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
     kpt = kp_targets(model)
     kp_idx = torch.tensor([k[0] for k in kpt], device=dev)
     kp_w = torch.tensor([k[3] for k in kpt], device=dev)
+    kp_face = torch.tensor([k[3] == FACE_W and k[1] == "vertex" for k in kpt], device=dev)
     kp_isj = torch.tensor([k[1] == "joint" for k in kpt], device=dev)
     kp_id = torch.tensor([k[2] for k in kpt], device=dev)
     Mcal = torch.tensor([[1., 0, 0], [0, -1, 0], [0, 0, -1]], device=dev)  # Sapiens -> camera (see fuse)
@@ -196,6 +209,7 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
     keys = [k for i, k in enumerate(fit["frames"]) if (used is None or bool(used[i])) and k in sap
             and k not in blended]
     new_frames, new_extra, stats = dict(fit["frames"]), dict(fit.get("extra", {})), []
+    new_expr = dict(fit.get("expr", {}))
     hm, wm = next(iter(sap.values()))[2].shape
 
     for c0 in range(0, len(keys), chunk):
@@ -211,6 +225,13 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
         dts = torch.stack([m[2] for m in mp]); present = torch.stack([m[3] for m in mp])
         Am = torch.stack([m[4] for m in mp]); kps = torch.stack([m[5] for m in mp])[:, kp_idx]
         kconf = torch.where(kps[..., 2] > 0.3, kps[..., 2], torch.zeros_like(kps[..., 2])) * kp_w
+        # the face has its own scale: its landmarks are measured relative to the face size
+        fconf = torch.where(kp_face[None] & (kps[..., 2] > 0.5), kps[..., 2], torch.zeros_like(kps[..., 2]))
+        fy = torch.where(fconf > 0, kps[..., 1], torch.full_like(kps[..., 1], float("nan")))
+        face_h = (fy.nan_to_num(-1e9).max(1).values - fy.nan_to_num(1e9).min(1).values).clamp(min=0)
+        fconf = fconf * (face_h > 15)[:, None] * ((fconf > 0).sum(1) >= 8)[:, None]
+        fsig = (FACE_SIGMA * face_h).clamp(min=1.0)[:, None]
+        kconf = kconf * ~kp_face[None]
         fsz = torch.tensor([[float(x) for x in sizes[k.rsplit(":", 1)[0]]] for k in ks], device=dev)  # (B,2) W,H
         from .outline import frame_focal
         f = torch.tensor([frame_focal(fit, k, fsz[i].tolist()) for i, k in enumerate(ks)], device=dev)
@@ -226,7 +247,10 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
         d_pose = torch.zeros_like(pose0, requires_grad=True)
         d_tr = torch.zeros_like(tr0, requires_grad=True)
         d_jaw = torch.zeros(B, 3, device=dev, requires_grad=True)
-        opt = torch.optim.Adam([d_go, d_pose, d_tr, d_jaw], lr=0.02)
+        ne = model.num_expr
+        expr = torch.stack([torch.as_tensor(fit.get("expr", {}).get(k, np.zeros(ne)), device=dev, dtype=torch.float32)
+                            for k in ks]).requires_grad_(True)
+        opt = torch.optim.Adam([d_go, d_pose, d_tr, d_jaw, expr], lr=0.02)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, iters, eta_min=0.002)
 
         def to_map(X):
@@ -240,7 +264,7 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
         def losses(vis=None):
             ex = ex0.clone()
             ex[:, 0] = ex0[:, 0] + d_jaw
-            out = model(betas, go0 + d_go, pose0 + d_pose, tr0 + d_tr, ex)
+            out = model(betas, go0 + d_go, pose0 + d_pose, tr0 + d_tr, ex, expr=expr)
             V = out.vertices
             # keypoints
             P = torch.where(kp_isj[None, :, None], out.joints[:, kp_id.clamp(max=54)], V[:, kp_id])
@@ -251,6 +275,8 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
             far = (torch.sqrt(r2 + KP_SIGMA ** 2) - KP_SIGMA) / KP_SIGMA
             near = r2 / (r2 + KP_SIGMA ** 2)
             e_kp = (kconf * torch.where(kps[..., 2] > 0.6, far, near)).sum() / kconf.sum().clamp(min=1)
+            rf = (torch.sqrt(r2 + fsig ** 2) - fsig) / fsig
+            e_face = (fconf * rf).sum() / fconf.sum().clamp(min=1)
             # surface samples (triangle centroids)
             a, b, c = V[:, faces[:, 0]], V[:, faces[:, 1]], V[:, faces[:, 2]]
             Pc = (a + b + c) / 3
@@ -286,28 +312,30 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
             e_in = rob(dout ** 2).mean()
             e_pr = ((d_pose ** 2).sum(-1).mean() + (d_go ** 2).sum(-1).mean() + JAW_PRIOR * (d_jaw ** 2).sum(-1).mean()) / ROT_SIGMA ** 2 \
                 + (d_tr ** 2).sum(-1).mean() / TRANSL_SIGMA ** 2
-            return dict(kp=e_kp, part=e_part, normal=e_n, cover=e_cov, inside=e_in, prior=e_pr), vis
+            e_ex = (expr ** 2).sum(-1).mean()
+            return dict(kp=e_kp, face=e_face, part=e_part, normal=e_n, cover=e_cov, inside=e_in, prior=e_pr, expr=e_ex), vis
 
         vis = None
         for it in range(iters):
             if it % 20 == 0:
                 vis = None
             L, vis = losses(vis)
-            loss = L["kp"] + L["part"] + 2.0 * L["normal"] + L["cover"] + INSIDE_W * L["inside"] + 0.02 * L["prior"]
+            loss = L["kp"] + FACE_TERM_W * L["face"] + L["part"] + 2.0 * L["normal"] + L["cover"] + INSIDE_W * L["inside"] + 0.02 * L["prior"] + EXPR_W * L["expr"]
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
             if it == 0:
                 first = {k: float(v.detach()) for k, v in L.items()}
         last = {k: float(v) for k, v in losses(None)[0].items()}
         stats.append((first, last))
         log(f"register frames {c0}-{c0 + B - 1}: " + "  ".join(
-            f"{k} {first[k]:.3f}->{last[k]:.3f}" for k in ("kp", "part", "normal", "cover", "inside")) + f"  prior {last['prior']:.2f}")
+            f"{k} {first[k]:.3f}->{last[k]:.3f}" for k in ("kp", "face", "part", "normal", "cover", "inside")) + f"  prior {last['prior']:.2f}  expr {last['expr'] ** 0.5:.2f}")
         with torch.no_grad():
             for i, k in enumerate(ks):
                 new_frames[k] = ((go0 + d_go)[i].cpu().numpy(), (pose0 + d_pose)[i].reshape(-1).cpu().numpy(),
                                  (tr0 + d_tr)[i].cpu().numpy())
                 ex = ex0[i].clone(); ex[0] += d_jaw[i]
                 new_extra[k] = ex.cpu().numpy()
-    return new_frames, new_extra, stats
+                new_expr[k] = expr[i].detach().cpu().numpy()
+    return new_frames, new_extra, new_expr, stats
 
 
 def run_register(subject: Path, iters=300, log=print):
@@ -317,9 +345,9 @@ def run_register(subject: Path, iters=300, log=print):
         log("register: fit.pt is already registered; run `fit` again first to redo it")
         return fit
     model = SMPLXLite(smplx_path(fit["gender"]), num_betas=len(fit["betas"]), device=dev)
-    frames, extra, stats = register(subject, fit, model, iters, log=log)
+    frames, extra, expr, stats = register(subject, fit, model, iters, log=log)
     out = dict(fit)
-    out["frames"], out["extra"] = frames, extra
+    out["frames"], out["extra"], out["expr"] = frames, extra, expr
     out["registered"] = True
     import shutil
     shutil.copyfile(subject / "fit.pt", subject / "fit_unregistered.pt")

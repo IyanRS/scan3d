@@ -223,7 +223,9 @@ def run_texture(subject: Path, size: int = TEX, log=print):
         go, pose, transl = (torch.as_tensor(x, device=dev)[None] for x in fit["frames"][f"{vid}:{fr}"])
         ex = fit.get("extra", {}).get(f"{vid}:{fr}")
         ex = None if ex is None else torch.as_tensor(ex, device=dev)[None]
-        V = model(betas, go, pose.view(1, 21, 3), transl, ex, offs).vertices[0]
+        e = fit.get("expr", {}).get(f"{vid}:{fr}")
+        e = None if e is None else torch.as_tensor(e, device=dev)[None].float()
+        V = model(betas, go, pose.view(1, 21, 3), transl, ex, offs, expr=e).vertices[0]
         N = vertex_normals(V, faces_t)
         P = (V[tv] * tb[..., None]).sum(1)                                       # (K,3)
         Nn = F.normalize((N[tv] * tb[..., None]).sum(1), dim=-1)

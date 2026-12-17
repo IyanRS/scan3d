@@ -117,7 +117,9 @@ def evaluate(subject: Path, fit_name="fit.pt", keys=None, return_masks=False):
         ex = fit.get("extra", {}).get(key)
         ex = None if ex is None else torch.as_tensor(ex, device=dev)[None]
         t = lambda x: torch.as_tensor(x, device=dev)[None]
-        V = m(betas, t(go), t(pose).view(1, 21, 3), t(tr), ex).vertices[0].cpu().numpy()
+        e = fit.get("expr", {}).get(key)
+        V = m(betas, t(go), t(pose).view(1, 21, 3), t(tr), ex,
+              expr=None if e is None else t(e).float()).vertices[0].cpu().numpy()
         f = frame_focal(fit, key, size)
         uv = V[:, :2] / V[:, 2:3] * f + np.array(size) / 2
         M = body_mask(uv, faces, A, seg.shape)
