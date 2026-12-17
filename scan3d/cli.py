@@ -180,6 +180,11 @@ def cmd_register(a):
     run_register(sub)
 
 
+def cmd_shape(a):
+    from .shape import run_shape
+    run_shape(subject_dir(a.name), epochs=a.epochs)
+
+
 def cmd_hair(a):
     from .hair import run_hair
     run_hair(subject_dir(a.name), describe=a.describe)
@@ -259,6 +264,8 @@ def main(argv=None):
     s.add_argument("name"); s.set_defaults(fn=cmd_camera)
     s = sub.add_parser("register", help="refine every frame's pose against Sapiens 2 (sharper textures)")
     s.add_argument("name"); s.set_defaults(fn=cmd_register)
+    s = sub.add_parser("shape", help="fit the body shape (betas + smooth surface detail) to all frames")
+    s.add_argument("name"); s.add_argument("--epochs", type=int, default=60); s.set_defaults(fn=cmd_shape)
     s = sub.add_parser("fit"); s.add_argument("name"); fit_args(s); s.set_defaults(fn=cmd_fit)
     s = sub.add_parser("hair"); s.add_argument("name")
     s.add_argument("--describe", action="store_true",

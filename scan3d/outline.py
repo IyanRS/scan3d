@@ -105,7 +105,8 @@ def evaluate(subject: Path, fit_name="fit.pt", keys=None, return_masks=False):
     for f in glob.glob(str(subject / "obs" / "*.npz")):
         size = tuple(int(v) for v in np.load(f)["size"])
         break
-    betas = torch.as_tensor(fit["betas"], device=dev)[None]
+    betas = torch.as_tensor(fit["betas"], device=dev).float()[None]
+    offs = None if fit.get("offsets") is None else torch.as_tensor(fit["offsets"], device=dev).float()
     out, masks = {}, {}
     used = dict(zip(fit["frames"], fit.get("used", [True] * len(fit["frames"]))))
     for key, (go, pose, tr) in fit["frames"].items():
@@ -118,7 +119,7 @@ def evaluate(subject: Path, fit_name="fit.pt", keys=None, return_masks=False):
         ex = None if ex is None else torch.as_tensor(ex, device=dev)[None]
         t = lambda x: torch.as_tensor(x, device=dev)[None]
         e = fit.get("expr", {}).get(key)
-        V = m(betas, t(go), t(pose).view(1, 21, 3), t(tr), ex,
+        V = m(betas, t(go), t(pose).view(1, 21, 3), t(tr), ex, offs,
               expr=None if e is None else t(e).float()).vertices[0].cpu().numpy()
         f = frame_focal(fit, key, size)
         uv = V[:, :2] / V[:, 2:3] * f + np.array(size) / 2

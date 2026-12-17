@@ -62,6 +62,8 @@ MIN_SKIN_COV, MAX_MISSED, MIN_INSIDE = 0.5, 3.0, 0.5   # frame rejection after r
 FACE_W = 0.5          # weight of each face landmark (there are ~25)
 FACE_SIGMA = 0.03     # face landmark scale, as a fraction of the face's height in the picture
 FACE_TERM_W = 1.0
+FACE_BODY_GRAD = 0.25  # share of the face term's pull that reaches the body and its placement
+HEAD_POSE = [J["neck"] - 1, J["head"] - 1]   # body_pose rows the face term may turn
 EXPR_W = 0.005        # pull of the expression toward neutral (units: SMPL-X expression std)
 VSTRIDE = 2               # every 2nd vertex projected for the outline terms
 
@@ -155,11 +157,11 @@ def outline_maps(sap_item, size, rng, held=None):
     return pts, cls, ok, out.astype(np.float32)
 
 
-def frame_maps(sap_item, dev):
+def frame_maps(sap_item, dev, cloth_w=0.5):
     """Per-frame tensors: normals (3,h,w), normal weight (h,w), part distance maps (P,h',w'), part present (P,)."""
     A, nmap, seg, kp = sap_item
     fg = cv2.erode((seg > 0).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-    wcls = np.where(np.isin(seg, CLOTH_IDS), 0.5, 1.0)
+    wcls = np.where(np.isin(seg, CLOTH_IDS), cloth_w, 1.0)
     wcls[np.isin(seg, HAIR_IDS + NON_BODY_IDS)] = 0
     nw = (fg * wcls).astype(np.float32)
     small = seg[::DT_DOWN, ::DT_DOWN]
@@ -180,162 +182,233 @@ def sample(maps, xy, size):
     return F.grid_sample(maps, g, align_corners=True, padding_mode="border")[..., 0]   # (B,C,N)
 
 
-def register(subject: Path, fit, model, iters=200, chunk=12, log=print):
-    dev = model.v_template.device
-    from .scene import BLEND_MAX, load_scene
-    sap = load_sapiens(subject)
-    scene = load_scene(subject)
-    blended = {k for k, (_, b) in scene.items() if b > BLEND_MAX}
-    faces = torch.as_tensor(model.faces, device=dev, dtype=torch.long)
-    fpart = part_of_face(model, faces)
-    jpart = torch.full((model.weights.shape[1],), -1, dtype=torch.long, device=dev)
-    for i, (js, _) in enumerate(PARTS.values()):
-        jpart[js] = i
-    vsel = torch.arange(0, model.weights.shape[0], VSTRIDE, device=dev)
-    vpart = jpart[model.weights[vsel].argmax(1)]                               # (Nv,)
-    allow = torch.as_tensor(skin_parts(), device=dev)                          # (29,P)
+class Context:
+    """Everything the per-frame losses share: model, part labels, keypoint targets, measurements."""
+
+    def __init__(self, subject: Path, fit, model):
+        from .scene import BLEND_MAX, load_scene
+        dev = self.dev = model.v_template.device
+        self.fit, self.model = fit, model
+        self.sap = load_sapiens(subject)
+        self.scene = load_scene(subject)
+        self.blended = {k for k, (_, b) in self.scene.items() if b > BLEND_MAX}
+        self.faces = torch.as_tensor(model.faces, device=dev, dtype=torch.long)
+        self.fpart = part_of_face(model, self.faces)
+        jpart = torch.full((model.weights.shape[1],), -1, dtype=torch.long, device=dev)
+        for i, (js, _) in enumerate(PARTS.values()):
+            jpart[js] = i
+        self.vsel = torch.arange(0, model.weights.shape[0], VSTRIDE, device=dev)
+        self.vpart = jpart[model.weights[self.vsel].argmax(1)]                   # (Nv,)
+        self.allow = torch.as_tensor(skin_parts(), device=dev)                  # (29,P)
+        kpt = kp_targets(model)
+        self.kp_idx = torch.tensor([k[0] for k in kpt], device=dev)
+        self.kp_w = torch.tensor([k[3] for k in kpt], device=dev)
+        self.kp_face = torch.tensor([k[3] == FACE_W and k[1] == "vertex" for k in kpt], device=dev)
+        self.kp_isj = torch.tensor([k[1] == "joint" for k in kpt], device=dev)
+        self.kp_id = torch.tensor([k[2] for k in kpt], device=dev)
+        self.Mcal = torch.tensor([[1., 0, 0], [0, -1, 0], [0, 0, -1]], device=dev)  # Sapiens -> camera
+        self.sizes = {f.stem: np.load(f, allow_pickle=True)["size"] for f in (subject / "obs").glob("*.npz")}
+        self.hm, self.wm = next(iter(self.sap.values()))[2].shape
+
+    def keys(self):
+        used = self.fit.get("used")
+        return [k for i, k in enumerate(self.fit["frames"]) if (used is None or bool(used[i])) and k in self.sap
+                and k not in self.blended]
+
+
+def prepare(ctx: Context, ks, rng, cloth_normal_w=0.5):
+    """Measurement tensors and starting pose for a batch of frames."""
+    from .outline import frame_focal
+    dev, fit, sap = ctx.dev, ctx.fit, ctx.sap
+    B = len(ks)
+    q = dict(ks=ks, B=B)
+    q["go0"] = torch.stack([torch.as_tensor(fit["frames"][k][0], device=dev) for k in ks]).float()
+    q["pose0"] = torch.stack([torch.as_tensor(fit["frames"][k][1], device=dev).view(21, 3) for k in ks]).float()
+    q["tr0"] = torch.stack([torch.as_tensor(fit["frames"][k][2], device=dev) for k in ks]).float()
+    q["ex0"] = torch.stack([torch.as_tensor(fit["extra"][k], device=dev) if k in fit.get("extra", {})
+                            else torch.zeros(33, 3, device=dev) for k in ks]).float()
+    q["expr0"] = torch.stack([torch.as_tensor(fit.get("expr", {}).get(k, np.zeros(ctx.model.num_expr)), device=dev)
+                              for k in ks]).float()
+    mp = [frame_maps(sap[k], dev, cloth_normal_w) for k in ks]
+    q["nmaps"] = torch.stack([m[0] for m in mp]); q["nw"] = torch.stack([m[1] for m in mp])[:, None]
+    q["dts"] = torch.stack([m[2] for m in mp]); q["present"] = torch.stack([m[3] for m in mp])
+    q["Am"] = torch.stack([m[4] for m in mp]).float(); kps = q["kps"] = torch.stack([m[5] for m in mp])[:, ctx.kp_idx]
+    kconf = torch.where(kps[..., 2] > 0.3, kps[..., 2], torch.zeros_like(kps[..., 2])) * ctx.kp_w
+    # the face has its own scale: its landmarks are measured relative to the face size
+    fconf = torch.where(ctx.kp_face[None] & (kps[..., 2] > 0.5), kps[..., 2], torch.zeros_like(kps[..., 2]))
+    fy = torch.where(fconf > 0, kps[..., 1], torch.full_like(kps[..., 1], float("nan")))
+    face_h = (fy.nan_to_num(-1e9).max(1).values - fy.nan_to_num(1e9).min(1).values).clamp(min=0)
+    q["fconf"] = fconf * (face_h > 15)[:, None] * ((fconf > 0).sum(1) >= 8)[:, None]
+    q["fsig"] = (FACE_SIGMA * face_h).clamp(min=1.0)[:, None]
+    q["kconf"] = kconf * ~ctx.kp_face[None]
+    q["fsz"] = fsz = torch.tensor([[float(x) for x in ctx.sizes[k.rsplit(":", 1)[0]]] for k in ks], device=dev)
+    q["f"] = torch.tensor([frame_focal(fit, k, fsz[i].tolist()) for i, k in enumerate(ks)], device=dev)
+    om = [outline_maps(sap[k], fsz[i].tolist(), rng, ctx.scene[k][0] if k in ctx.scene else None)
+          for i, k in enumerate(ks)]
+    q["sk_pts"] = torch.as_tensor(np.stack([o[0] for o in om]), device=dev)       # (B,Ns,2)
+    q["sk_ok"] = torch.as_tensor(np.stack([o[2] for o in om]), device=dev)        # (B,Ns)
+    q["sk_cls"] = torch.as_tensor(np.stack([o[1] for o in om]), device=dev)       # (B,Ns) Sapiens class
+    sk_allow = ctx.allow[q["sk_cls"]]                                            # (B,Ns,P)
+    q["sk_mask"] = sk_allow.gather(2, ctx.vpart.clamp(min=0)[None, None].expand(B, N_SKIN, -1)) & (ctx.vpart >= 0)
+    q["outside"] = torch.as_tensor(np.stack([o[3] for o in om]), device=dev)[:, None]  # (B,1,h,w)
+    return q
+
+
+def new_params(q):
+    """Per-frame variables: changes to rotation, pose, translation, jaw; the expression itself."""
+    B, dev = q["B"], q["go0"].device
+    return dict(d_go=torch.zeros(B, 3, device=dev, requires_grad=True),
+                d_pose=torch.zeros(B, 21, 3, device=dev, requires_grad=True),
+                d_tr=torch.zeros(B, 3, device=dev, requires_grad=True),
+                d_jaw=torch.zeros(B, 3, device=dev, requires_grad=True),
+                expr=q["expr0"].clone().requires_grad_(True))
+
+
+def batch_losses(ctx: Context, q, prm, betas, offsets=None, vis=None):
+    model, faces, fpart, hm, wm, dev = ctx.model, ctx.faces, ctx.fpart, ctx.hm, ctx.wm, ctx.dev
+    B, Am, f, fsz = q["B"], q["Am"], q["f"], q["fsz"]
+    go0, pose0, tr0, ex0 = q["go0"], q["pose0"], q["tr0"], q["ex0"]
+    d_go, d_pose, d_tr, d_jaw, expr = prm["d_go"], prm["d_pose"], prm["d_tr"], prm["d_jaw"], prm["expr"]
+    kps = q["kps"]
+
+    def to_map(X):
+        z = X[..., 2].clamp(min=0.05)
+        u = X[..., 0] / z * f[:, None] + fsz[:, None, 0] / 2
+        v = X[..., 1] / z * f[:, None] + fsz[:, None, 1] / 2
+        mx = Am[:, None, 0, 0] * u + Am[:, None, 0, 1] * v + Am[:, None, 0, 2]
+        my = Am[:, None, 1, 0] * u + Am[:, None, 1, 1] * v + Am[:, None, 1, 2]
+        return torch.stack([mx, my], -1), z
+
+    ex = ex0.clone()
+    ex[:, 0] = ex0[:, 0] + d_jaw
+    out = model(betas, go0 + d_go, pose0 + d_pose, tr0 + d_tr, ex, offsets, expr=expr)
+    V = out.vertices
+    # keypoints
+    P = torch.where(ctx.kp_isj[None, :, None], out.joints[:, ctx.kp_id.clamp(max=54)], V[:, ctx.kp_id])
+    xy, _ = to_map(P)
+    r2 = ((xy - kps[..., :2]) ** 2).sum(-1)
+    # confident keypoints keep pulling at any distance (a raised arm can start far off);
+    # doubtful ones are robust to being wrong
+    far = (torch.sqrt(r2 + KP_SIGMA ** 2) - KP_SIGMA) / KP_SIGMA
+    near = r2 / (r2 + KP_SIGMA ** 2)
+    kconf = q["kconf"]
+    e_kp = (kconf * torch.where(kps[..., 2] > 0.6, far, near)).sum() / kconf.sum().clamp(min=1)
+    # the face term moves expression, jaw, neck and head fully; the rest of the body only weakly
+    soft = lambda x: FACE_BODY_GRAD * x + (1 - FACE_BODY_GRAD) * x.detach()
+    pf = soft(pose0 + d_pose).clone()
+    pf[:, HEAD_POSE] = pose0[:, HEAD_POSE] + d_pose[:, HEAD_POSE]
+    Vf = model(betas, soft(go0 + d_go), pf, soft(tr0 + d_tr), ex, offsets, expr=expr).vertices
+    xyf, _ = to_map(Vf[:, ctx.kp_id.clamp(max=Vf.shape[1] - 1)])
+    r2 = ((xyf - kps[..., :2]) ** 2).sum(-1)
+    fsig, fconf = q["fsig"], q["fconf"]
+    rf = (torch.sqrt(r2 + fsig ** 2) - fsig) / fsig
+    e_face = (fconf * rf).sum() / fconf.sum().clamp(min=1)
+    # surface samples (triangle centroids)
+    a, b, c = V[:, faces[:, 0]], V[:, faces[:, 1]], V[:, faces[:, 2]]
+    Pc = (a + b + c) / 3
+    n = F.normalize(torch.cross(b - a, c - a, dim=-1), dim=-1)
+    xy, z = to_map(Pc)
+    if vis is None:
+        with torch.no_grad():
+            facing = (n * F.normalize(-Pc, dim=-1)).sum(-1)
+            ins = (xy[..., 0] >= 0) & (xy[..., 0] < wm - 1) & (xy[..., 1] >= 0) & (xy[..., 1] < hm - 1) & (facing > 0.1)
+            zi = xy[..., 1].long().clamp(0, hm - 1) * wm + xy[..., 0].long().clamp(0, wm - 1)
+            zi = zi + torch.arange(B, device=dev)[:, None] * hm * wm
+            zb = torch.full((B * hm * wm,), 1e9, device=dev)
+            zb.scatter_reduce_(0, zi[ins], z[ins], "amin")
+            zb = -F.max_pool2d(-zb.view(B, 1, hm, wm), 5, 1, 2).view(-1)
+            vis = ins & (z <= zb[zi] + 0.02)
+    # parts: distance to pixels of the same part (DT at reduced resolution)
+    dts, present = q["dts"], q["present"]
+    dt = sample(dts, xy / DT_DOWN, dts.shape[-2:])                      # (B,P,N)
+    dsel = dt.gather(1, fpart.clamp(min=0)[None, None].expand(B, 1, -1))[:, 0]
+    pw = vis.float() * present.gather(1, fpart.clamp(min=0)[None].expand(B, -1)).float() * (fpart >= 0)
+    e_part = (pw * dsel ** 2 / (dsel ** 2 + PART_SIGMA ** 2)).sum() / pw.sum().clamp(min=1)
+    # normals
+    nm = sample(q["nmaps"], xy, (hm, wm)).permute(0, 2, 1) @ ctx.Mcal.T     # (B,N,3) camera
+    w_n = vis.float() * sample(q["nw"], xy, (hm, wm))[:, 0]
+    e_n = (w_n * (1 - (F.normalize(nm, dim=-1) * n).sum(-1))).sum() / w_n.sum().clamp(min=1)
+    # outline: skin covered by its part; body inside the person
+    vxy, _ = to_map(V[:, ctx.vsel])
+    d2 = torch.cdist(q["sk_pts"], vxy).pow(2)                           # (B,Ns,Nv)
+    d2 = torch.where(q["sk_mask"], d2, torch.full_like(d2, 1e8)).min(-1).values
+    ok = q["sk_ok"] * (d2 < 1e7)
+    rob = lambda x2: (torch.sqrt(x2 + OUT_SCALE ** 2) - OUT_SCALE) / KP_SIGMA
+    e_cov = (ok * rob(d2)).sum() / ok.sum().clamp(min=1)
+    dout = sample(q["outside"], vxy, (hm, wm))[:, 0]
+    e_in = rob(dout ** 2).mean()
+    e_pr = ((d_pose ** 2).sum(-1).mean() + (d_go ** 2).sum(-1).mean() + JAW_PRIOR * (d_jaw ** 2).sum(-1).mean()) / ROT_SIGMA ** 2 \
+        + (d_tr ** 2).sum(-1).mean() / TRANSL_SIGMA ** 2
+    e_ex = (expr ** 2).sum(-1).mean()
+    return dict(kp=e_kp, face=e_face, part=e_part, normal=e_n, cover=e_cov, inside=e_in, prior=e_pr, expr=e_ex), vis
+
+
+def total_loss(L, inside_w=INSIDE_W):
+    return (L["kp"] + FACE_TERM_W * L["face"] + L["part"] + 2.0 * L["normal"] + L["cover"]
+            + inside_w * L["inside"] + 0.02 * L["prior"] + EXPR_W * L["expr"])
+
+
+def store(q, prm, frames, extra, expr):
+    """Write a batch's refined pose and expression into the fit dicts."""
+    with torch.no_grad():
+        for i, k in enumerate(q["ks"]):
+            frames[k] = ((q["go0"] + prm["d_go"])[i].cpu().numpy(), (q["pose0"] + prm["d_pose"])[i].reshape(-1).cpu().numpy(),
+                         (q["tr0"] + prm["d_tr"])[i].cpu().numpy())
+            ex = q["ex0"][i].clone(); ex[0] += prm["d_jaw"][i]
+            extra[k] = ex.cpu().numpy()
+            expr[k] = prm["expr"][i].detach().cpu().numpy()
+
+
+def register(subject: Path, fit, model, iters=200, chunk=12, log=print, keys=None):
+    """Refine each frame's pose and expression with the body shape held fixed (fit's betas and offsets)."""
+    ctx = Context(subject, fit, model)
+    dev = ctx.dev
+    betas = torch.as_tensor(fit["betas"], device=dev).float()[None]
+    offsets = None if fit.get("offsets") is None else torch.as_tensor(fit["offsets"], device=dev).float()
     rng = np.random.default_rng(0)
-    kpt = kp_targets(model)
-    kp_idx = torch.tensor([k[0] for k in kpt], device=dev)
-    kp_w = torch.tensor([k[3] for k in kpt], device=dev)
-    kp_face = torch.tensor([k[3] == FACE_W and k[1] == "vertex" for k in kpt], device=dev)
-    kp_isj = torch.tensor([k[1] == "joint" for k in kpt], device=dev)
-    kp_id = torch.tensor([k[2] for k in kpt], device=dev)
-    Mcal = torch.tensor([[1., 0, 0], [0, -1, 0], [0, 0, -1]], device=dev)  # Sapiens -> camera (see fuse)
-    sizes = {f.stem: np.load(f, allow_pickle=True)["size"] for f in (subject / "obs").glob("*.npz")}
-    fm = fit.get("focal_mult", 0.9)
-    betas = torch.as_tensor(fit["betas"], device=dev)[None]
-    used = fit.get("used")
-    keys = [k for i, k in enumerate(fit["frames"]) if (used is None or bool(used[i])) and k in sap
-            and k not in blended]
+    keys = ctx.keys() if keys is None else keys
     new_frames, new_extra, stats = dict(fit["frames"]), dict(fit.get("extra", {})), []
     new_expr = dict(fit.get("expr", {}))
-    hm, wm = next(iter(sap.values()))[2].shape
-
     for c0 in range(0, len(keys), chunk):
-        ks = keys[c0:c0 + chunk]
-        B = len(ks)
-        go0 = torch.stack([torch.as_tensor(fit["frames"][k][0], device=dev) for k in ks])
-        pose0 = torch.stack([torch.as_tensor(fit["frames"][k][1], device=dev).view(21, 3) for k in ks])
-        tr0 = torch.stack([torch.as_tensor(fit["frames"][k][2], device=dev) for k in ks])
-        ex0 = torch.stack([torch.as_tensor(fit["extra"][k], device=dev) if k in fit.get("extra", {})
-                           else torch.zeros(33, 3, device=dev) for k in ks])
-        mp = [frame_maps(sap[k], dev) for k in ks]
-        nmaps = torch.stack([m[0] for m in mp]); nw = torch.stack([m[1] for m in mp])[:, None]
-        dts = torch.stack([m[2] for m in mp]); present = torch.stack([m[3] for m in mp])
-        Am = torch.stack([m[4] for m in mp]); kps = torch.stack([m[5] for m in mp])[:, kp_idx]
-        kconf = torch.where(kps[..., 2] > 0.3, kps[..., 2], torch.zeros_like(kps[..., 2])) * kp_w
-        # the face has its own scale: its landmarks are measured relative to the face size
-        fconf = torch.where(kp_face[None] & (kps[..., 2] > 0.5), kps[..., 2], torch.zeros_like(kps[..., 2]))
-        fy = torch.where(fconf > 0, kps[..., 1], torch.full_like(kps[..., 1], float("nan")))
-        face_h = (fy.nan_to_num(-1e9).max(1).values - fy.nan_to_num(1e9).min(1).values).clamp(min=0)
-        fconf = fconf * (face_h > 15)[:, None] * ((fconf > 0).sum(1) >= 8)[:, None]
-        fsig = (FACE_SIGMA * face_h).clamp(min=1.0)[:, None]
-        kconf = kconf * ~kp_face[None]
-        fsz = torch.tensor([[float(x) for x in sizes[k.rsplit(":", 1)[0]]] for k in ks], device=dev)  # (B,2) W,H
-        from .outline import frame_focal
-        f = torch.tensor([frame_focal(fit, k, fsz[i].tolist()) for i, k in enumerate(ks)], device=dev)
-        om = [outline_maps(sap[k], fsz[i].tolist(), rng, scene[k][0] if k in scene else None)
-              for i, k in enumerate(ks)]
-        sk_pts = torch.as_tensor(np.stack([o[0] for o in om]), device=dev)       # (B,Ns,2)
-        sk_ok = torch.as_tensor(np.stack([o[2] for o in om]), device=dev)        # (B,Ns)
-        sk_allow = allow[torch.as_tensor(np.stack([o[1] for o in om]), device=dev)]  # (B,Ns,P)
-        sk_mask = sk_allow.gather(2, vpart.clamp(min=0)[None, None].expand(B, N_SKIN, -1)) & (vpart >= 0)  # (B,Ns,Nv)
-        outside = torch.as_tensor(np.stack([o[3] for o in om]), device=dev)[:, None]  # (B,1,h,w)
-
-        d_go = torch.zeros_like(go0, requires_grad=True)
-        d_pose = torch.zeros_like(pose0, requires_grad=True)
-        d_tr = torch.zeros_like(tr0, requires_grad=True)
-        d_jaw = torch.zeros(B, 3, device=dev, requires_grad=True)
-        ne = model.num_expr
-        expr = torch.stack([torch.as_tensor(fit.get("expr", {}).get(k, np.zeros(ne)), device=dev, dtype=torch.float32)
-                            for k in ks]).requires_grad_(True)
-        opt = torch.optim.Adam([d_go, d_pose, d_tr, d_jaw, expr], lr=0.02)
+        q = prepare(ctx, keys[c0:c0 + chunk], rng)
+        prm = new_params(q)
+        opt = torch.optim.Adam(list(prm.values()), lr=0.02)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, iters, eta_min=0.002)
-
-        def to_map(X):
-            z = X[..., 2].clamp(min=0.05)
-            u = X[..., 0] / z * f[:, None] + fsz[:, None, 0] / 2
-            v = X[..., 1] / z * f[:, None] + fsz[:, None, 1] / 2
-            mx = Am[:, None, 0, 0] * u + Am[:, None, 0, 1] * v + Am[:, None, 0, 2]
-            my = Am[:, None, 1, 0] * u + Am[:, None, 1, 1] * v + Am[:, None, 1, 2]
-            return torch.stack([mx, my], -1), z
-
-        def losses(vis=None):
-            ex = ex0.clone()
-            ex[:, 0] = ex0[:, 0] + d_jaw
-            out = model(betas, go0 + d_go, pose0 + d_pose, tr0 + d_tr, ex, expr=expr)
-            V = out.vertices
-            # keypoints
-            P = torch.where(kp_isj[None, :, None], out.joints[:, kp_id.clamp(max=54)], V[:, kp_id])
-            xy, _ = to_map(P)
-            r2 = ((xy - kps[..., :2]) ** 2).sum(-1)
-            # confident keypoints keep pulling at any distance (a raised arm can start far off);
-            # doubtful ones are robust to being wrong
-            far = (torch.sqrt(r2 + KP_SIGMA ** 2) - KP_SIGMA) / KP_SIGMA
-            near = r2 / (r2 + KP_SIGMA ** 2)
-            e_kp = (kconf * torch.where(kps[..., 2] > 0.6, far, near)).sum() / kconf.sum().clamp(min=1)
-            rf = (torch.sqrt(r2 + fsig ** 2) - fsig) / fsig
-            e_face = (fconf * rf).sum() / fconf.sum().clamp(min=1)
-            # surface samples (triangle centroids)
-            a, b, c = V[:, faces[:, 0]], V[:, faces[:, 1]], V[:, faces[:, 2]]
-            Pc = (a + b + c) / 3
-            n = F.normalize(torch.cross(b - a, c - a, dim=-1), dim=-1)
-            xy, z = to_map(Pc)
-            if vis is None:
-                with torch.no_grad():
-                    facing = (n * F.normalize(-Pc, dim=-1)).sum(-1)
-                    ins = (xy[..., 0] >= 0) & (xy[..., 0] < wm - 1) & (xy[..., 1] >= 0) & (xy[..., 1] < hm - 1) & (facing > 0.1)
-                    zi = xy[..., 1].long().clamp(0, hm - 1) * wm + xy[..., 0].long().clamp(0, wm - 1)
-                    zi = zi + torch.arange(B, device=dev)[:, None] * hm * wm
-                    zb = torch.full((B * hm * wm,), 1e9, device=dev)
-                    zb.scatter_reduce_(0, zi[ins], z[ins], "amin")
-                    zb = -F.max_pool2d(-zb.view(B, 1, hm, wm), 5, 1, 2).view(-1)
-                    vis = ins & (z <= zb[zi] + 0.02)
-            # parts: distance to pixels of the same part (DT at reduced resolution)
-            dt = sample(dts, xy / DT_DOWN, dts.shape[-2:])                      # (B,P,N)
-            dsel = dt.gather(1, fpart.clamp(min=0)[None, None].expand(B, 1, -1))[:, 0]
-            pw = vis.float() * present.gather(1, fpart.clamp(min=0)[None].expand(B, -1)).float() * (fpart >= 0)
-            e_part = (pw * dsel ** 2 / (dsel ** 2 + PART_SIGMA ** 2)).sum() / pw.sum().clamp(min=1)
-            # normals
-            nm = sample(nmaps, xy, (hm, wm)).permute(0, 2, 1) @ Mcal.T             # (B,N,3) camera
-            w_n = vis.float() * sample(nw, xy, (hm, wm))[:, 0]
-            e_n = (w_n * (1 - (F.normalize(nm, dim=-1) * n).sum(-1))).sum() / w_n.sum().clamp(min=1)
-            # outline: skin covered by its part; body inside the person
-            vxy, _ = to_map(V[:, vsel])
-            d2 = torch.cdist(sk_pts, vxy).pow(2)                                # (B,Ns,Nv)
-            d2 = torch.where(sk_mask, d2, torch.full_like(d2, 1e8)).min(-1).values
-            ok = sk_ok * (d2 < 1e7)
-            rob = lambda x2: (torch.sqrt(x2 + OUT_SCALE ** 2) - OUT_SCALE) / KP_SIGMA
-            e_cov = (ok * rob(d2)).sum() / ok.sum().clamp(min=1)
-            dout = sample(outside, vxy, (hm, wm))[:, 0]
-            e_in = rob(dout ** 2).mean()
-            e_pr = ((d_pose ** 2).sum(-1).mean() + (d_go ** 2).sum(-1).mean() + JAW_PRIOR * (d_jaw ** 2).sum(-1).mean()) / ROT_SIGMA ** 2 \
-                + (d_tr ** 2).sum(-1).mean() / TRANSL_SIGMA ** 2
-            e_ex = (expr ** 2).sum(-1).mean()
-            return dict(kp=e_kp, face=e_face, part=e_part, normal=e_n, cover=e_cov, inside=e_in, prior=e_pr, expr=e_ex), vis
-
         vis = None
         for it in range(iters):
             if it % 20 == 0:
                 vis = None
-            L, vis = losses(vis)
-            loss = L["kp"] + FACE_TERM_W * L["face"] + L["part"] + 2.0 * L["normal"] + L["cover"] + INSIDE_W * L["inside"] + 0.02 * L["prior"] + EXPR_W * L["expr"]
+            L, vis = batch_losses(ctx, q, prm, betas, offsets, vis)
+            loss = total_loss(L)
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
             if it == 0:
                 first = {k: float(v.detach()) for k, v in L.items()}
-        last = {k: float(v) for k, v in losses(None)[0].items()}
+        last = {k: float(v) for k, v in batch_losses(ctx, q, prm, betas, offsets)[0].items()}
         stats.append((first, last))
-        log(f"register frames {c0}-{c0 + B - 1}: " + "  ".join(
+        log(f"register frames {c0}-{c0 + q['B'] - 1}: " + "  ".join(
             f"{k} {first[k]:.3f}->{last[k]:.3f}" for k in ("kp", "face", "part", "normal", "cover", "inside")) + f"  prior {last['prior']:.2f}  expr {last['expr'] ** 0.5:.2f}")
-        with torch.no_grad():
-            for i, k in enumerate(ks):
-                new_frames[k] = ((go0 + d_go)[i].cpu().numpy(), (pose0 + d_pose)[i].reshape(-1).cpu().numpy(),
-                                 (tr0 + d_tr)[i].cpu().numpy())
-                ex = ex0[i].clone(); ex[0] += d_jaw[i]
-                new_extra[k] = ex.cpu().numpy()
-                new_expr[k] = expr[i].detach().cpu().numpy()
+        store(q, prm, new_frames, new_extra, new_expr)
     return new_frames, new_extra, new_expr, stats
+
+
+def mark_unused(subject: Path, out, sc, log=print):
+    """Frames that still don't match are the wrong person, a blend of two shots or a broken
+    measurement: leave them out of everything downstream. Saves fit.pt."""
+    keys = list(out["frames"])
+    used = np.array(out["used"], bool).copy()
+    from .scene import BLEND_MAX, load_scene
+    blended = [k for k, (_, b) in load_scene(subject).items() if b > BLEND_MAX and k in keys]
+    for k in blended:
+        used[keys.index(k)] = False
+    if blended:
+        log(f"{len(blended)} cross-fade frames left out: " + ", ".join(k.rsplit(':', 1)[1] for k in blended))
+    bad = [k for k, r in sc.items() if r["skin_cov"] < MIN_SKIN_COV or r["missed"] > MAX_MISSED or r["inside"] < MIN_INSIDE]
+    for k in bad:
+        used[keys.index(k)] = False
+    out["used"] = used
+    out["outline"] = sc
+    torch.save(out, subject / "fit.pt")
+    log(f"{len(bad)} frames still off, left out: " + ", ".join(k.rsplit(':', 1)[1] for k in bad))
 
 
 def run_register(subject: Path, iters=300, log=print):
@@ -352,24 +425,7 @@ def run_register(subject: Path, iters=300, log=print):
     import shutil
     shutil.copyfile(subject / "fit.pt", subject / "fit_unregistered.pt")
     torch.save(out, subject / "fit.pt")
-    # frames that still don't match are the wrong person, a blend of two shots or
-    # a broken measurement: leave them out of everything downstream
     from .outline import evaluate
-    sc = evaluate(subject, "fit.pt")
-    keys = list(out["frames"])
-    used = np.array(out["used"], bool).copy()
-    from .scene import BLEND_MAX, load_scene
-    blended = [k for k, (_, b) in load_scene(subject).items() if b > BLEND_MAX and k in keys]
-    for k in blended:
-        used[keys.index(k)] = False
-    if blended:
-        log(f"register: {len(blended)} cross-fade frames left out: " + ", ".join(k.rsplit(':', 1)[1] for k in blended))
-    bad = [k for k, r in sc.items() if r["skin_cov"] < MIN_SKIN_COV or r["missed"] > MAX_MISSED or r["inside"] < MIN_INSIDE]
-    for k in bad:
-        used[keys.index(k)] = False
-    out["used"] = used
-    out["outline"] = sc
-    torch.save(out, subject / "fit.pt")
-    log(f"register: {len(bad)} frames still off after registration, left out: " + ", ".join(k.rsplit(':', 1)[1] for k in bad))
+    mark_unused(subject, out, evaluate(subject, "fit.pt"), log)
     log(f"register: refined poses saved to {subject / 'fit.pt'} (previous: fit_unregistered.pt)")
     return out

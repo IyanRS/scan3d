@@ -1,7 +1,8 @@
 # Roadmap
 
-Goal: video(s) of a person in, a realistic unclothed, hairless 3D model of that
-person out (SMPL-X based, ready for clothes and hair in Blender), running locally.
+Goal: video(s) of a person in, a realistic 3D model of that person out, running
+locally: first the person as filmed (clothes and hair included), then an
+unclothed, hairless body derived from it, ready for clothes and hair in Blender.
 The model gets better as more videos are added.
 
 ## Done
@@ -24,29 +25,45 @@ The model gets better as more videos are added.
     The window is in seconds, so any frame rate works.
 - **Texture**: skin taken from Sapiens 2 parts, with a band next to hair skipped
   so the hairline doesn't bake into the forehead.
+- **Facial expressions per frame**: 50 SMPL-X expression components fitted to
+  Sapiens face landmarks (matched by name to SMPL-X's face landmarks), so open
+  mouths, brows and lids follow the footage.
+- **Shape fit experiment** (`shape`, kept for reference): betas plus a smooth
+  displacement shared by all frames, scored on held-out frames. Gains were small
+  (held-out missed edge 0.38% -> 0.37%) and pushing the generic template further
+  distorts it (neck/jowls). Conclusion: the template is the wrong place to get
+  the person's real geometry from.
 
-## Next
+## Next: reconstruct the person, then derive the body
 
-1. **Facial expressions per frame.** SMPL-X ships 100 expression shapes, held at
-   zero so far. Fit them per frame to the ~200 Sapiens face keypoints (brows,
-   eyelids, lip contours, nose, jaw).
-   - Each frame's face then matches, which helps outlines and the texture bake.
-   - The neutral face is estimated with expressions explained away instead of
-     averaged into it.
-   - Export expressions as shape keys, so the face can be animated in Blender.
-2. **Shape and detail from outlines, in two layers.**
-   - *Identity*: one permanent shape (betas + per-vertex offsets) shared by all frames.
-   - *Dynamics*: a small, smooth per-frame correction for flexing muscles and soft
-     tissue, penalised so only changes the video really supports end up in it.
-   Without the split, a flexed muscle in a few frames would be baked into the
-   permanent shape.
-3. **Fine detail from close-ups.** Look into Gaussian avatars on SMPL-X learned
-   from monocular video (e.g. Meta's ExAvatar: body, face expressions and hands).
-   Check licences before adopting anything.
-4. **Optional upscaling** (off by default, may introduce artifacts).
-   - Diffusion upscaling of textures and inpainting of skin never seen.
-   - Keep *measured* and *synthesized* detail in separate texture / normal maps,
-     so it's always clear which detail came from the footage.
+Change of direction. Instead of deforming a generic body until it matches, build
+the person's real (clothed, haired) appearance and geometry from the footage
+first, and only then estimate the unclothed body from it.
+
+1. **Gaussian avatar of the clothed person** (own trainer on `gsplat`, Apache-2.0).
+   - 2D Gaussians (surfels) in a canonical space, carried into each frame by the
+     fitted SMPL-X pose (skinning weights of the nearest body vertex) and the
+     per-frame camera. Every shot is just another view of the same canonical person.
+   - Initialised from a point cloud: Sapiens depth of each frame, aligned to the
+     fitted body (Sapiens depth is relative), back-projected and merged.
+   - Losses: colour, person mask, Sapiens normals and depth, plus smoothness.
+   - Per-frame colour correction (exposure / white balance) so lighting
+     differences between shots aren't baked into the colours.
+   - Body pose and expression are refined against the images as well.
+2. **Mesh from the avatar**: render depth/normals of the canonical avatar from
+   many views and fuse them (TSDF), giving a clothed, haired mesh with texture.
+3. **Unclothed body from the mesh**: where skin is visible, the body is the
+   mesh; under clothes and hair it is estimated (body fitted inside the clothed
+   surface, smooth fill). Hair and clothes can be exported separately.
+4. **Later**: per-frame dynamics (muscles, soft tissue), optional upscaling with
+   measured and synthesized detail kept apart.
+
+Candidates checked (licence of the code, from GitHub):
+- ExAvatar (MIT; needs FLAME and the Inria rasterizer, which is non-commercial),
+  GaussianAvatar (MIT), 3DGS-Avatar (MIT), GART (MIT), Vid2Avatar (MIT).
+- Animatable Gaussians, GauHuman, 2D Gaussian Splatting: custom/unclear licences.
+- `gsplat` (Apache-2.0) renders 3D and 2D Gaussians with depth and normals,
+  so the trainer can be written on it without non-commercial dependencies.
 
 ## Principles
 
