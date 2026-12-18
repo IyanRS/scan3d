@@ -43,6 +43,8 @@ This step uses [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.
 
 `scan3d` sets up the compiler environment for its own process (it changes no system settings). `scan3d setup` also applies three small Windows build fixes to the installed gsplat 1.5.3: it drops a GCC-only flag and removes a `const` from two template instantiations that MSVC can't link. It's safe to run again, and needs running again after reinstalling gsplat.
 
+Training also uses a perceptual loss, [LPIPS](https://github.com/richzhang/PerceptualSimilarity) (BSD-2-Clause, installed by `requirements.txt`). It builds on torchvision's ImageNet VGG16 weights, which torchvision downloads to its cache (`%USERPROFILE%\.cache\torch\hub\checkpoints`, 528 MB) the first time the step runs.
+
 ## Use
 
 ```powershell

@@ -11,6 +11,7 @@
   update NAME VIDEO...       add + fit + hair + export in one go
   blender NAME               open Blender and build the body + hair groom
   register NAME              Sapiens maps + per-frame camera and pose (for avatar)
+  hands NAME [FIT...]        hand close-up keypoints; finger error of fits
   avatar NAME [--eval-only]  train the Gaussian avatar (experimental, needs gsplat)
 """
 from __future__ import annotations
@@ -190,7 +191,19 @@ def cmd_register(a):
         run_sapiens(sub)
     from .scene import run_scene
     run_scene(sub)
+    from .hands import hand_report, run_hand_crops
+    run_hand_crops(sub)
     run_register(sub)
+    hand_report(sub, "fit_unregistered.pt")
+    hand_report(sub, "fit.pt")
+
+
+def cmd_hands(a):
+    from .hands import hand_report, run_hand_crops
+    sub = subject_dir(a.name)
+    run_hand_crops(sub)
+    for f in a.fits or ["fit.pt"]:
+        hand_report(sub, f)
 
 
 def cmd_shape(a):
@@ -287,6 +300,9 @@ def main(argv=None):
     s.add_argument("name"); s.set_defaults(fn=cmd_register)
     s = sub.add_parser("shape", help="fit the body shape (betas + smooth surface detail) to all frames")
     s.add_argument("name"); s.add_argument("--epochs", type=int, default=60); s.set_defaults(fn=cmd_shape)
+    s = sub.add_parser("hands", help="finger keypoints from hand close-ups, and how well a fit matches them")
+    s.add_argument("name"); s.add_argument("fits", nargs="*", help="fit files to measure (default fit.pt)")
+    s.set_defaults(fn=cmd_hands)
     s = sub.add_parser("avatar", help="Gaussian avatar of the person as filmed (clothes and hair included)")
     s.add_argument("name"); s.add_argument("--steps", type=int, default=15000)
     s.add_argument("--eval-only", action="store_true", help="only judge and render a trained avatar")

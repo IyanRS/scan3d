@@ -13,6 +13,8 @@ translation, 21 body joints, jaw) is refined against three dense signals:
 * normals   - visible surface normals must match the measured ones (skin
               fully, clothing half, hair not at all); this fixes rotations
               that keypoints barely see (head turn and tilt, forearm twist)
+* hands     - finger keypoints from hand close-ups (hands.py) set the finger joints
+              and wrists, at a scale relative to the hand's size in the picture
 * outline   - every skin pixel of the person must be covered by the matching
               body part ("cover"), and the body must stay inside the person,
               clothes included ("inside"). Both keep pulling at any distance,
@@ -66,6 +68,12 @@ FACE_BODY_GRAD = 0.25  # share of the face term's pull that reaches the body and
 HEAD_POSE = [J["neck"] - 1, J["head"] - 1]   # body_pose rows the face term may turn
 EXPR_W = 0.005        # pull of the expression toward neutral (units: SMPL-X expression std)
 VSTRIDE = 2               # every 2nd vertex projected for the outline terms
+HAND_SIGMA = 0.08     # hand keypoint scale, as a fraction of the hand's length in the picture
+HAND_TERM_W = 1.0
+HAND_ROT_SIGMA = 0.6  # rad per finger joint, prior on the change from the start
+WRIST_POSE = [J["left_wrist"] - 1, J["right_wrist"] - 1]
+# body_pose rows the hand term may turn fully: the arm chains (none of them moves the head or face)
+ARM_POSE = [J[f"{s}_{j}"] - 1 for s in ("left", "right") for j in ("collar", "shoulder", "elbow", "wrist")]
 
 
 def kp_targets(model: SMPLXLite):
@@ -207,6 +215,11 @@ class Context:
         self.kp_isj = torch.tensor([k[1] == "joint" for k in kpt], device=dev)
         self.kp_id = torch.tensor([k[2] for k in kpt], device=dev)
         self.Mcal = torch.tensor([[1., 0, 0], [0, -1, 0], [0, 0, -1]], device=dev)  # Sapiens -> camera
+        from .hands import SIDES, load_hands, smplx_hand_points
+        self.hands = load_hands(subject)
+        hp = [x for s_ in SIDES for x in smplx_hand_points(model)[s_]]           # 42 = left 21, right 21
+        self.h_isj = torch.tensor([k == "joint" for k, _ in hp], device=dev)
+        self.h_id = torch.tensor([i for _, i in hp], device=dev)
         self.sizes = {f.stem: np.load(f, allow_pickle=True)["size"] for f in (subject / "obs").glob("*.npz")}
         self.hm, self.wm = next(iter(self.sap.values()))[2].shape
 
@@ -241,7 +254,28 @@ def prepare(ctx: Context, ks, rng, cloth_normal_w=0.5):
     q["fconf"] = fconf * (face_h > 15)[:, None] * ((fconf > 0).sum(1) >= 8)[:, None]
     q["fsig"] = (FACE_SIGMA * face_h).clamp(min=1.0)[:, None]
     q["kconf"] = kconf * ~ctx.kp_face[None]
+    # hand close-ups: keypoints in map px, confidence, and a scale from each hand's length
+    from .hands import MIN_CONF, MIN_SEEN
+    hk = torch.zeros(B, 2, 21, 3, device=dev)
+    for i, k in enumerate(ks):
+        if k in ctx.hands:
+            kp, box = ctx.hands[k]
+            for s_ in range(2):
+                if box[s_].any():
+                    hk[i, s_] = torch.as_tensor(kp[s_], device=dev)
+    A2 = q["Am"]                                                          # frame px -> map px
+    hxy = torch.einsum("bij,bshj->bshi", A2[:, :, :2], hk[..., :2]) + A2[:, None, None, :, 2]
+    hc = torch.where(hk[..., 2] > MIN_CONF, hk[..., 2], torch.zeros_like(hk[..., 2]))
+    hc = hc * ((hc > 0).sum(-1, keepdim=True) >= MIN_SEEN)
+    q["hkp"], q["hconf"] = hxy.reshape(B, 42, 2), hc.reshape(B, 42)
     q["fsz"] = fsz = torch.tensor([[float(x) for x in ctx.sizes[k.rsplit(":", 1)[0]]] for k in ks], device=dev)
+    # keypoints on or past the frame edge: a joint out of view gets placed on the edge
+    from .hands import EDGE
+    uv = torch.linalg.solve(q["Am"][:, None, :, :2], (kps[..., :2] - q["Am"][:, None, :, 2])[..., None])[..., 0]
+    m = EDGE * fsz.max(-1).values[:, None]
+    inside = (uv[..., 0] > m) & (uv[..., 0] < fsz[:, None, 0] - m) & (uv[..., 1] > m) & (uv[..., 1] < fsz[:, None, 1] - m)
+    q["kconf"] = q["kconf"] * inside
+    q["fconf"] = q["fconf"] * inside
     q["f"] = torch.tensor([frame_focal(fit, k, fsz[i].tolist()) for i, k in enumerate(ks)], device=dev)
     om = [outline_maps(sap[k], fsz[i].tolist(), rng, ctx.scene[k][0] if k in ctx.scene else None)
           for i, k in enumerate(ks)]
@@ -261,7 +295,21 @@ def new_params(q):
                 d_pose=torch.zeros(B, 21, 3, device=dev, requires_grad=True),
                 d_tr=torch.zeros(B, 3, device=dev, requires_grad=True),
                 d_jaw=torch.zeros(B, 3, device=dev, requires_grad=True),
+                d_hand=torch.zeros(B, 30, 3, device=dev, requires_grad=True),
                 expr=q["expr0"].clone().requires_grad_(True))
+
+
+def hand_term(h_isj, h_id, joints, verts, to_map, hkp, hsig, hconf):
+    """Robust distance of the 42 hand points (left 21, right 21) to the close-up keypoints, in
+    units of each hand's own scale, so small and large hands in the picture count the same."""
+    Ph = torch.where(h_isj[None, :, None], joints[:, h_id.clamp(max=joints.shape[1] - 1)], verts[:, h_id])
+    xyh, _ = to_map(Ph)
+    r2 = ((xyh - hkp) ** 2).sum(-1)
+    return (hconf * (torch.sqrt(r2 + hsig ** 2) - hsig) / hsig).sum() / hconf.sum().clamp(min=1)
+
+
+def hand_prior(d_hand):
+    return (d_hand ** 2).sum(-1).sum(-1).mean() / HAND_ROT_SIGMA ** 2
 
 
 def batch_losses(ctx: Context, q, prm, betas, offsets=None, vis=None):
@@ -269,6 +317,7 @@ def batch_losses(ctx: Context, q, prm, betas, offsets=None, vis=None):
     B, Am, f, fsz = q["B"], q["Am"], q["f"], q["fsz"]
     go0, pose0, tr0, ex0 = q["go0"], q["pose0"], q["tr0"], q["ex0"]
     d_go, d_pose, d_tr, d_jaw, expr = prm["d_go"], prm["d_pose"], prm["d_tr"], prm["d_jaw"], prm["expr"]
+    d_hand = prm["d_hand"]
     kps = q["kps"]
 
     def to_map(X):
@@ -281,6 +330,7 @@ def batch_losses(ctx: Context, q, prm, betas, offsets=None, vis=None):
 
     ex = ex0.clone()
     ex[:, 0] = ex0[:, 0] + d_jaw
+    ex[:, 3:] = ex0[:, 3:] + d_hand
     out = model(betas, go0 + d_go, pose0 + d_pose, tr0 + d_tr, ex, offsets, expr=expr)
     V = out.vertices
     # keypoints
@@ -297,12 +347,21 @@ def batch_losses(ctx: Context, q, prm, betas, offsets=None, vis=None):
     soft = lambda x: FACE_BODY_GRAD * x + (1 - FACE_BODY_GRAD) * x.detach()
     pf = soft(pose0 + d_pose).clone()
     pf[:, HEAD_POSE] = pose0[:, HEAD_POSE] + d_pose[:, HEAD_POSE]
-    Vf = model(betas, soft(go0 + d_go), pf, soft(tr0 + d_tr), ex, offsets, expr=expr).vertices
+    pf[:, ARM_POSE] = pose0[:, ARM_POSE] + d_pose[:, ARM_POSE]          # the hand term moves the arms
+    of = model(betas, soft(go0 + d_go), pf, soft(tr0 + d_tr), ex, offsets, expr=expr)
+    Vf = of.vertices
     xyf, _ = to_map(Vf[:, ctx.kp_id.clamp(max=Vf.shape[1] - 1)])
     r2 = ((xyf - kps[..., :2]) ** 2).sum(-1)
     fsig, fconf = q["fsig"], q["fconf"]
     rf = (torch.sqrt(r2 + fsig ** 2) - fsig) / fsig
     e_face = (fconf * rf).sum() / fconf.sum().clamp(min=1)
+    # hands: close-up finger keypoints move the fingers and wrists, the rest of the body weakly
+    # each hand's scale in map px, from the model (its length over its distance), not the keypoints
+    from .hands import hand_length_px
+    s_map = torch.sqrt(torch.det(Am[:, :, :2]).abs())                     # map px per frame px
+    hsig = (HAND_SIGMA * s_map[:, None] * hand_length_px(of.joints, f[:, None]).detach()).clamp(min=0.5)
+    hsig = hsig[..., None].expand(B, 2, 21).reshape(B, 42)
+    e_hand = hand_term(ctx.h_isj, ctx.h_id, of.joints, Vf, to_map, q["hkp"], hsig, q["hconf"])
     # surface samples (triangle centroids)
     a, b, c = V[:, faces[:, 0]], V[:, faces[:, 1]], V[:, faces[:, 2]]
     Pc = (a + b + c) / 3
@@ -338,13 +397,14 @@ def batch_losses(ctx: Context, q, prm, betas, offsets=None, vis=None):
     dout = sample(q["outside"], vxy, (hm, wm))[:, 0]
     e_in = rob(dout ** 2).mean()
     e_pr = ((d_pose ** 2).sum(-1).mean() + (d_go ** 2).sum(-1).mean() + JAW_PRIOR * (d_jaw ** 2).sum(-1).mean()) / ROT_SIGMA ** 2 \
-        + (d_tr ** 2).sum(-1).mean() / TRANSL_SIGMA ** 2
+        + (d_tr ** 2).sum(-1).mean() / TRANSL_SIGMA ** 2 \
+        + hand_prior(d_hand)
     e_ex = (expr ** 2).sum(-1).mean()
-    return dict(kp=e_kp, face=e_face, part=e_part, normal=e_n, cover=e_cov, inside=e_in, prior=e_pr, expr=e_ex), vis
+    return dict(kp=e_kp, face=e_face, hand=e_hand, part=e_part, normal=e_n, cover=e_cov, inside=e_in, prior=e_pr, expr=e_ex), vis
 
 
 def total_loss(L, inside_w=INSIDE_W):
-    return (L["kp"] + FACE_TERM_W * L["face"] + L["part"] + 2.0 * L["normal"] + L["cover"]
+    return (L["kp"] + FACE_TERM_W * L["face"] + HAND_TERM_W * L["hand"] + L["part"] + 2.0 * L["normal"] + L["cover"]
             + inside_w * L["inside"] + 0.02 * L["prior"] + EXPR_W * L["expr"])
 
 
@@ -354,7 +414,7 @@ def store(q, prm, frames, extra, expr):
         for i, k in enumerate(q["ks"]):
             frames[k] = ((q["go0"] + prm["d_go"])[i].cpu().numpy(), (q["pose0"] + prm["d_pose"])[i].reshape(-1).cpu().numpy(),
                          (q["tr0"] + prm["d_tr"])[i].cpu().numpy())
-            ex = q["ex0"][i].clone(); ex[0] += prm["d_jaw"][i]
+            ex = q["ex0"][i].clone(); ex[0] += prm["d_jaw"][i]; ex[3:] += prm["d_hand"][i]
             extra[k] = ex.cpu().numpy()
             expr[k] = prm["expr"][i].detach().cpu().numpy()
 
@@ -386,7 +446,7 @@ def register(subject: Path, fit, model, iters=200, chunk=12, log=print, keys=Non
         last = {k: float(v) for k, v in batch_losses(ctx, q, prm, betas, offsets)[0].items()}
         stats.append((first, last))
         log(f"register frames {c0}-{c0 + q['B'] - 1}: " + "  ".join(
-            f"{k} {first[k]:.3f}->{last[k]:.3f}" for k in ("kp", "face", "part", "normal", "cover", "inside")) + f"  prior {last['prior']:.2f}  expr {last['expr'] ** 0.5:.2f}")
+            f"{k} {first[k]:.3f}->{last[k]:.3f}" for k in ("kp", "face", "hand", "part", "normal", "cover", "inside")) + f"  prior {last['prior']:.2f}  expr {last['expr'] ** 0.5:.2f}")
         store(q, prm, new_frames, new_extra, new_expr)
     return new_frames, new_extra, new_expr, stats
 

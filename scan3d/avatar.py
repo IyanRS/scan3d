@@ -18,13 +18,15 @@ back-projected, carried into the rest pose and merged. gsplat (Apache-2.0)
 renders the discs and grows / prunes them where the images ask for it.
 Late in training each frame's pose is refined against the images as well.
 
-Every HOLDOUT-th frame is held out and only used to judge the result.
+One frame in HOLDOUT is held out and only used to judge the result; which ones is decided by
+the frame's name, so the same frames stay held out when frames are added or dropped.
 Writes subjects/<name>/avatar/: data.pt (prepared frames), avatar.pt, renders.
 """
 from __future__ import annotations
 
 import json
 import math
+import zlib
 import time
 from pathlib import Path
 
@@ -39,7 +41,7 @@ from .outline import SKIN_IDS, frame_focal, in_frame, target_person
 from .paths import smplx_path
 from .sapiens import CLASSES, H, HAIR_IDS, STORE, W, crop_affine, load_sapiens
 
-HOLDOUT = 5            # every 5th usable frame is kept out of training
+HOLDOUT = 5            # one usable frame in 5 is kept out of training
 KNN = 4                # body vertices that carry each disc
 VOXEL = 0.008          # m, point cloud merge grid
 MAX_BODY_DIST = 0.25   # m, depth points further than this from the body are dropped
@@ -48,7 +50,16 @@ AGREE_CELL, AGREE_MIN = 0.02, 3   # keep rest-pose points that this many frames 
 PTS_PER_FRAME = 40000
 DEPTH_SPREAD_MAX = 0.025   # m, frames whose depth doesn't agree with the body this well aren't used for depth
 STEPS = 15000
-POSE_FROM = 0.4        # fraction of training after which poses are refined too
+POSE_FROM = 0.05       # fraction of training after which poses are refined too
+POSE_DEPTH_FALLOFF = 0.3   # joints further down the body's joint tree get a looser pose prior
+W_PART = 0.1           # rendered body-part labels must agree with Sapiens' part labels
+GRID = (8, 16, 16)     # per-frame colour grid: brightness bins, rows, columns
+W_GRID_TV, GRID_LR = 10.0, 2e-3
+W_LPIPS, LPIPS_FROM, LPIPS_PATCH = 0.1, 0.3, 256   # perceptual loss: weight, start, patch side (px)
+# full-resolution close-ups of the face and hands, cut from the video where the training map shrinks them
+PATCH, PATCH_MIN = 160, 64   # close-up side in px: at most, and at least
+PATCH_GAIN = 1.5             # cut one only where it holds at least this much more detail than the map
+PATCH_FROM, W_PATCH = 0.1, 1.0
 W_SSIM, W_MASK, W_NORMAL, W_DEPTH, W_NCONS = 0.2, 1.0, 0.1, 0.5, 0.05
 HAIR_NORMAL_W = 0.3    # Sapiens normals on hair are rougher
 COLOR_REG, POSE_REG = 0.01, 1.0
@@ -132,6 +143,11 @@ def body_inputs(fit, key, dev):
 
 
 # ------------------------------------------------------------------ data
+def held_out(key: str) -> bool:
+    """Whether a frame is kept out of training: fixed by its name, not by its place in the list."""
+    return zlib.crc32(key.encode()) % HOLDOUT == 0
+
+
 def usable_keys(subject: Path, fit, sap):
     from .scene import BLEND_MAX, load_scene
     scene = load_scene(subject)
@@ -146,11 +162,14 @@ def build_data(subject: Path, fit, model, log=print):
     out = subject / "avatar" / "data.pt"
     sap = load_sapiens(subject)
     keys, scene = usable_keys(subject, fit, sap)
+    frames = {}
     if out.exists():
         data = torch.load(out, weights_only=False)
         if data["keys"] == keys:
             return data
-        log("avatar: the registered frames changed, rebuilding the frame data")
+        # a frame's data doesn't depend on the registered pose: keep what's there, add the new ones
+        frames = {k: v for k, v in data["frames"].items() if k in keys}
+        log(f"avatar: the usable frames changed; reusing {len(frames)}, adding {len(set(keys) - set(frames))}")
     out.parent.mkdir(exist_ok=True)
     from .camera import _pointmap_model
     from .scene import limit_held
@@ -162,14 +181,15 @@ def build_data(subject: Path, fit, model, log=print):
     betas = torch.as_tensor(np.asarray(fit["betas"], np.float32), device=dev)[None]
     offs = fit.get("offsets"); offs = None if offs is None else torch.as_tensor(offs, device=dev).float()
     h, w = H // STORE, W // STORE
-    frames = {}
     t0 = time.time()
     for f in sorted((subject / "obs").glob("*.npz")):
         d = np.load(f, allow_pickle=True)
         video = json.loads(f.with_suffix(".json").read_text())["video"]
         size = [float(x) for x in d["size"]]
         sq = {int(fr): d["sq"][j] for j, fr in enumerate(d["frame"])}
-        want = [int(k.rsplit(":", 1)[1]) for k in keys if k.rsplit(":", 1)[0] == f.stem]
+        want = [int(k.rsplit(":", 1)[1]) for k in keys if k.rsplit(":", 1)[0] == f.stem and k not in frames]
+        if not want:
+            continue
         for fr, bgr in read_frames(video, want):
             key = f"{f.stem}:{fr}"
             M = crop_affine(sq[fr])
@@ -197,11 +217,124 @@ def build_data(subject: Path, fit, model, log=print):
     del pm
     torch.cuda.empty_cache()
     keys = [k for k in keys if k in frames]
-    test = keys[HOLDOUT - 1::HOLDOUT]
+    test = [k for k in keys if held_out(k)]
     data = dict(keys=keys, test=test, train=[k for k in keys if k not in test], frames=frames, size=(h, w))
     torch.save(data, out)
     log(f"avatar data: {len(keys)} frames ({len(test)} held out)")
     return data
+
+
+def region_boxes(kp, conf=0.3):
+    """Square boxes around the face and each hand from Sapiens keypoints (map px):
+    {name: (centre (2,), side)}."""
+    from .hands import MIN_SEEN, SAP_IDS
+    from .sapiens import KP
+    face = [KP[n] for n in ("nose", "left_eye", "right_eye", "left_ear", "right_ear", "tip_of_chin",
+                            "l_outer_eye", "r_outer_eye")]
+    out = {}
+    for name, ids, scale, need in (("face", face, 2.2, 4), ("l_hand", SAP_IDS["left"], 1.5, MIN_SEEN),
+                                   ("r_hand", SAP_IDS["right"], 1.5, MIN_SEEN)):
+        q = kp[ids]
+        q = q[q[:, 2] > conf, :2]
+        if len(q) < need:
+            continue
+        lo, hi = q.min(0), q.max(0)
+        out[name] = ((lo + hi) / 2, scale * max(float((hi - lo).max()), 4.0))
+    return out
+
+
+def build_patches(subject: Path, data, fit, log=print):
+    """Full-resolution close-ups of the face and hands, cut straight from the video where the
+    training map shrinks them; cached in avatar/patches.pt. Each has its own camera matrix, so
+    the avatar renders into it like into any other picture."""
+    out = subject / "avatar" / "patches.pt"
+    cached = torch.load(out, weights_only=False) if out.exists() else {}
+    from .texture import read_frames
+    sap = load_sapiens(subject)
+    h, w = data["size"]
+    patches, t0, done = {}, time.time(), 0
+    for f in sorted((subject / "obs").glob("*.npz")):
+        d = np.load(f, allow_pickle=True)
+        video = json.loads(f.with_suffix(".json").read_text())["video"]
+        size = [float(x) for x in d["size"]]
+        want = {}
+        for k in data["keys"]:
+            stem, fr = k.rsplit(":", 1)
+            if stem != f.stem:
+                continue
+            fo = frame_focal(fit, k, size)
+            if k in cached and abs(cached[k][0] - fo) < 1e-3 * fo:     # cut before with the same camera
+                patches[k] = cached[k]
+                continue
+            A, kp = sap[k][0], sap[k][3]
+            s = float(np.sqrt(abs(np.linalg.det(A[:, :2]))))              # map px per frame px
+            cuts = []
+            for name, (c, side) in region_boxes(kp).items():
+                n = int(np.clip(round(side / s), PATCH_MIN, PATCH))
+                if side >= 8 and n / side >= PATCH_GAIN:
+                    cuts.append((name, c, side, n))
+            if cuts:
+                want[int(fr)] = (k, A, s, cuts)
+            else:
+                patches[k] = (fo, [])
+        if not want:
+            continue
+        for fr, bgr in read_frames(video, sorted(want)):
+            k, A, s, cuts = want[fr]
+            fo = frame_focal(fit, k, size)
+            Ai = cv2.invertAffineTransform(A.astype(np.float64))
+            fd = data["frames"][k]
+            lst = []
+            for name, c, side, n in cuts:
+                side_f = side / s
+                x0, y0 = Ai[:, :2] @ c + Ai[:, 2] - side_f / 2                 # corner, frame px
+                r = n / side_f                                               # patch px per frame px
+                M = np.float32([[r, 0, -x0 * r], [0, r, -y0 * r]])
+                img = cv2.warpAffine(bgr, M, (n, n), flags=cv2.INTER_AREA if r < 1 else cv2.INTER_CUBIC,
+                                     borderMode=cv2.BORDER_REPLICATE)
+                inside = cv2.warpAffine(np.ones(bgr.shape[:2], np.uint8), M, (n, n), flags=cv2.INTER_NEAREST,
+                                        borderValue=0)
+                Mpm = np.concatenate([A[:, :2] / r, (A[:, :2] @ np.array([x0, y0]) + A[:, 2])[:, None]], 1)
+                warp = lambda m, v, fl: cv2.warpAffine(m, Mpm, (n, n), flags=fl | cv2.WARP_INVERSE_MAP, borderValue=v)
+                person = warp(fd["person"].numpy().astype(np.uint8) * 255, 0, cv2.INTER_LINEAR)   # soft edge
+                unknown = (warp(fd["unknown"].numpy().astype(np.uint8), 1, cv2.INTER_NEAREST) > 0) | (inside == 0)
+                K = np.array([[fo * r, 0, (size[0] / 2 - x0) * r], [0, fo * r, (size[1] / 2 - y0) * r], [0, 0, 1]],
+                             np.float32)
+                gaff = np.diag([2 / (w - 1), 2 / (h - 1)]) @ Mpm
+                gaff[:, 2] -= 1
+                lst.append(dict(kind=name, gain=n / side, img=torch.as_tensor(img[..., ::-1].copy()),
+                                person=torch.as_tensor(person), unknown=torch.as_tensor(unknown),
+                                K=torch.as_tensor(K), gaff=torch.as_tensor(gaff.astype(np.float32))))
+            patches[k] = (fo, lst)
+            done += 1
+        log(f"avatar close-ups: cut from {done} frames of {f.stem} in {time.time() - t0:.0f}s")
+    if done or set(cached) != set(patches):
+        torch.save({**cached, **patches}, out)       # keep frames not used now, for later runs
+    return {k: v[1] for k, v in patches.items()}
+
+
+def patch_tensors(pt, dev):
+    pm = pt["person"].to(dev).float() / 255
+    valid = (~pt["unknown"].to(dev)).float()
+    sure = ((pm < 0.05) | (pm > 0.95)).float()          # the mask comes from the map: skip its blurred edge
+    return dict(img=pt["img"].to(dev).float() / 255, person=(pm > 0.5).float(), valid=valid, sure=valid * sure,
+                K=pt["K"].to(dev), gaff=pt["gaff"].to(dev))
+
+
+def patch_losses(out, t, cm, bg, grid=None, use_lpips=False):
+    rgb, alpha = out[0][0, ..., :3], out[1][0]
+    pred = apply_color(rgb, alpha, cm)
+    if grid is not None:
+        pred = apply_grid(grid, pred, alpha, t["gaff"])
+    pred = pred + (1 - alpha) * bg
+    gt = t["img"] * t["person"][..., None] + bg * (1 - t["person"][..., None])
+    v = t["sure"][..., None]
+    a_, b_ = (pred * v).permute(2, 0, 1)[None], (gt * v).permute(2, 0, 1)[None]
+    L = dict(l1=((pred - gt).abs() * v).sum() / (v.sum() * 3).clamp(min=1), ssim=1 - ssim(a_, b_),
+             mask=((alpha[..., 0] - t["person"]).abs() * t["sure"]).sum() / t["sure"].sum().clamp(min=1))
+    if use_lpips:
+        L["lpips"] = lpips_net(pred.device)(a_, b_, normalize=True).mean()
+    return L, pred
 
 
 @torch.no_grad()
@@ -250,6 +383,23 @@ def align_depth(data, fit, model, log=print):
 
 
 # ------------------------------------------------------------------ body carrying
+def part_tables(model: SMPLXLite):
+    """Body part of every vertex (the parts registration uses) and which Sapiens classes each
+    part may show up as: (V,) long, (29,P) bool. Clothing and hair may cover several parts."""
+    from .register import PARTS
+    names = list(PARTS)
+    jpart = torch.full((model.weights.shape[1],), -1, dtype=torch.long)
+    allow = torch.zeros(len(CLASSES), len(PARTS), dtype=torch.bool)
+    for pi, (js, cls) in enumerate(PARTS.values()):
+        jpart[js] = pi
+        for c in cls:
+            allow[CLASSES.index(c), pi] = True
+    # long hair falls over the shoulders and back; loose garments can cover anything
+    allow[CLASSES.index("Hair"), [names.index(n) for n in ("head", "torso", "l_uarm", "r_uarm")]] = True
+    allow[CLASSES.index("Apparel")] = True
+    return jpart[model.weights.argmax(1).cpu()], allow
+
+
 class Carrier:
     """Moves rest-pose points and discs into a frame along with the fitted body."""
 
@@ -259,6 +409,8 @@ class Carrier:
         z = torch.zeros(1, 3, device=dev)
         o = model(betas, z, torch.zeros(1, 21, 3, device=dev), z, None, offsets, lbs=True)
         self.v_canon = o.v_unposed[0]                      # rest pose, neutral face
+        self.vpart, self.allow = part_tables(model)
+        self.vpart, self.allow = self.vpart.to(dev), self.allow.to(dev)
 
     def body(self, go, pose, tr, ex, expr):
         o = self.model(self.betas, go[None], pose[None], tr[None], ex[None], self.offsets,
@@ -354,20 +506,25 @@ class Avatar:
             "colors": torch.nn.Parameter(C.clamp(0.02, 0.98).logit()),
         })
 
-    def render(self, car: Carrier, b, K, size, bg, **kw):
+    def render(self, car: Carrier, b, K, size, bg, parts=False, **kw):
+        """Colour (channels 0-2), then with parts=True one channel per body part, then depth (last)."""
         gsplat_env.prepare()
         from gsplat import rasterization_2dgs
         p = self.params
         idx, wts = self.nn
         x, q = car.carry(b, p["means"], p["quats"], idx, wts)
         h, w = size
+        col = torch.sigmoid(p["colors"])
+        if parts:
+            col = torch.cat([col, F.one_hot(self.part, car.allow.shape[1]).float()], -1)
         return rasterization_2dgs(x, q, torch.exp(p["scales"]), torch.sigmoid(p["opacities"]),
-                                  torch.sigmoid(p["colors"])[None], torch.eye(4, device=x.device)[None], K[None],
+                                  col[None], torch.eye(4, device=x.device)[None], K[None],
                                   w, h, render_mode="RGB+ED", **kw)   # black background: composite later
 
     def update_nn(self, car: Carrier):
         idx, dist = knn(self.params["means"].detach(), car.v_canon)
         self.nn = (idx, knn_weights(dist))
+        self.part = car.vpart[idx[:, 0]]                    # the nearest vertex's body part
 
 
 def frame_tensors(fr, dev):
@@ -377,7 +534,7 @@ def frame_tensors(fr, dev):
     nw[torch.isin(seg, torch.tensor(HAIR_IDS, device=dev))] = HAIR_NORMAL_W
     person = fr["person"].to(dev)
     valid = ~fr["unknown"].to(dev)
-    return dict(img=fr["img"].to(dev).float() / 255, person=person.float(), valid=valid.float(),
+    return dict(img=fr["img"].to(dev).float() / 255, person=person.float(), valid=valid.float(), seg=seg.long(),
                 normal=nrm, nw=nw * person * valid,
                 depth=fr["depth"].to(dev).float() * fr["dscale"] if fr.get("depth_ok") else None,
                 K=fr["K"].to(dev))
@@ -388,12 +545,95 @@ def apply_color(rgb, alpha, cm):
     return rgb @ cm[:, :3].T + alpha * cm[:, 3]
 
 
-def losses(out, t, cm, bg):
+def grid_identity(n, dev):
+    """n per-frame colour grids, each a 3x4 colour transform per (brightness, row, column) cell."""
+    eye = torch.cat([torch.eye(3), torch.zeros(3, 1)], 1).reshape(12, 1, 1, 1)
+    return eye.expand(12, *GRID).repeat(n, 1, 1, 1, 1).to(dev).contiguous()
+
+
+def apply_grid(g, img, alpha, xy=None):
+    """Per-frame colour grid (12,D,Hg,Wg) on a premultiplied image: each pixel gets the 3x4
+    transform interpolated at its position and brightness, so light that varies across the
+    picture (spotlights, coloured washes) is explained here, not baked into the person."""
+    h, w = img.shape[:2]
+    lum = ((img.detach() / alpha.detach().clamp(min=1e-3)).clamp(0, 1)
+           @ torch.tensor([0.299, 0.587, 0.114], device=img.device))
+    if xy is None:
+        ys, xs = torch.meshgrid(torch.linspace(-1, 1, h, device=img.device),
+                                torch.linspace(-1, 1, w, device=img.device), indexing="ij")
+    else:   # a close-up: xy (2,3) takes its pixels to the frame's [-1, 1] picture coordinates
+        yy, xx = torch.meshgrid(torch.arange(h, device=img.device, dtype=torch.float32),
+                                torch.arange(w, device=img.device, dtype=torch.float32), indexing="ij")
+        xs = xy[0, 0] * xx + xy[0, 1] * yy + xy[0, 2]
+        ys = xy[1, 0] * xx + xy[1, 1] * yy + xy[1, 2]
+    coords = torch.stack([xs, ys, lum * 2 - 1], -1)[None, None]              # (1,1,h,w,3)
+    A = F.grid_sample(g[None], coords, align_corners=True, padding_mode="border")[0, :, 0]
+    A = A.permute(1, 2, 0).reshape(h, w, 3, 4)
+    return (A[..., :3] @ img[..., None])[..., 0] + alpha * A[..., 3]
+
+
+def grid_tv(g):
+    return sum(((g.diff(dim=d)) ** 2).mean() for d in (1, 2, 3))
+
+
+def part_loss(out, t, allow):
+    """Where Sapiens labels a body part (or clothing, hair), the rendered discs there must belong
+    to a part that can show up as that label: catches limbs carried into the wrong place."""
+    P = allow.shape[1]
+    alpha = out[1][0][..., 0]
+    pr = out[0][0, ..., 3:3 + P] / alpha.clamp(min=1e-3)[..., None]
+    seg = t["seg"]
+    ok = (alpha.detach() > 0.5) & (t["person"] * t["valid"]).bool() & (seg > 0)
+    if ok.sum() < 50:
+        return None
+    pin = (pr * allow[seg].float()).sum(-1).clamp(max=1)
+    return -torch.log(pin[ok] + 0.01).mean()        # softened: keeps pulling even when far off
+
+
+_LPIPS = {}
+
+
+def lpips_net(dev):
+    """LPIPS with VGG16 features (BSD-2; the ImageNet VGG16 weights come from torchvision's cache)."""
+    dev = torch.device(dev).type                       # one copy whether asked for "cuda" or cuda:0
+    if dev not in _LPIPS:
+        import warnings
+        import lpips
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            net = lpips.LPIPS(net="vgg", verbose=False).to(dev).eval()
+        for q in net.parameters():
+            q.requires_grad_(False)
+        _LPIPS[dev] = net
+    return _LPIPS[dev]
+
+
+def perceptual(pred, gt, t, size=LPIPS_PATCH):
+    """LPIPS on a square patch around a random point on the person, at full training resolution:
+    rewards matching texture and edges, which per-pixel losses blur away."""
+    ys, xs = torch.nonzero((t["person"] * t["valid"]) > 0.5, as_tuple=True)
+    if len(ys) < 100:
+        return None
+    h, w = pred.shape[:2]
+    s = min(size, h, w)
+    j = int(torch.randint(len(ys), (1,)))
+    y0 = min(max(int(ys[j]) - s // 2, 0), h - s)
+    x0 = min(max(int(xs[j]) - s // 2, 0), w - s)
+    v = t["valid"][y0:y0 + s, x0:x0 + s, None]
+    a = (pred[y0:y0 + s, x0:x0 + s] * v).permute(2, 0, 1)[None]
+    b = (gt[y0:y0 + s, x0:x0 + s] * v).permute(2, 0, 1)[None]
+    return lpips_net(pred.device)(a, b, normalize=True).mean()
+
+
+def losses(out, t, cm, bg, grid=None):
     rgb, alpha = out[0][0, ..., :3], out[1][0]
-    depth = out[0][0, ..., 3:4]
+    depth = out[0][0, ..., -1:]
     rn = out[2][0]
     sn = out[3] if out[3].dim() == 3 else out[3][0]     # normals from depth (gsplat drops the camera axis)
-    pred = apply_color(rgb, alpha, cm) + (1 - alpha) * bg
+    pred = apply_color(rgb, alpha, cm)
+    if grid is not None:
+        pred = apply_grid(grid, pred, alpha)
+    pred = pred + (1 - alpha) * bg
     gt = t["img"] * t["person"][..., None] + bg * (1 - t["person"][..., None])
     v = t["valid"][..., None]
     L = {}
@@ -434,9 +674,16 @@ def train(subject: Path, steps=STEPS, log=print):
     d_pose = torch.nn.Parameter(torch.zeros(nf, 21, 3, device=dev))
     d_tr = torch.nn.Parameter(torch.zeros(nf, 3, device=dev))
     d_ex = torch.nn.Parameter(torch.zeros(nf, 33, 3, device=dev))
+    grids = torch.nn.Parameter(grid_identity(nf, dev))
+    # pose prior per body joint: looser the further down the joint tree (hands, feet)
+    depth = [0] * len(model.parents)
+    for j in range(1, len(depth)):
+        depth[j] = depth[model.parents[j]] + 1
+    wj = torch.tensor([1 / (1 + POSE_DEPTH_FALLOFF * depth[j]) for j in range(1, 22)], device=dev)
     lr = {"means": 1.6e-4, "scales": 5e-3, "quats": 1e-3, "opacities": 5e-2, "colors": 5e-3}
     opts = {k: torch.optim.Adam([av.params[k]], lr=lr[k], eps=1e-15) for k in av.params}
     o_frame = torch.optim.Adam([cms], lr=1e-3)
+    o_grid = torch.optim.Adam([grids], lr=GRID_LR)
     o_pose = torch.optim.Adam([d_go, d_pose, d_tr, d_ex], lr=3e-4)
     strategy = DefaultStrategy(key_for_gradient="gradient_2dgs", refine_start_iter=500,
                                refine_stop_iter=int(steps * 0.6), reset_every=3000, refine_every=100,
@@ -445,19 +692,46 @@ def train(subject: Path, steps=STEPS, log=print):
     state = strategy.initialize_state(scene_scale=1.0)
     size = data["size"]
     tens = {k: frame_tensors(data["frames"][k], dev) for k in train_keys}
+    patches = build_patches(subject, data, fit, log)
+    log(f"avatar: {sum(len(patches.get(k, [])) for k in train_keys)} close-ups in training frames")
     rng = np.random.default_rng(0)
-    t0, acc = time.time(), {}
+    t0, acc, cnt = time.time(), {}, {}
     for step in range(steps):
         i = int(rng.integers(nf)); key = train_keys[i]
         t = tens[key]
         go, pose, tr, ex, e = base[key]
         b = car.body(go + d_go[i], pose + d_pose[i], tr + d_tr[i], ex + d_ex[i], e)
         bg = torch.rand(3, device=dev)
-        out = av.render(car, b, t["K"], size, bg)
+        out = av.render(car, b, t["K"], size, bg, parts=True)
         meta = out[-1]
         strategy.step_pre_backward(av.params, opts, state, step, meta)
-        L, _, _ = losses(out, t, cms[i], bg)
-        loss = (1 - W_SSIM) * L["l1"] + W_SSIM * L["ssim"] + W_MASK * L["mask"] + W_NORMAL * L["normal"]
+        L, pred, gt = losses(out, t, cms[i], bg, grids[i])
+        loss_lp = 0.0
+        if step >= steps * LPIPS_FROM:
+            lpv = perceptual(pred, gt, t)
+            if lpv is not None:
+                L["lpips"] = lpv
+                loss_lp = W_LPIPS * lpv
+        lp = part_loss(out, t, car.allow)
+        if lp is not None:
+            L["part"] = lp
+            loss_part = W_PART * lp
+        else:
+            loss_part = 0.0
+        L["grid_tv"] = grid_tv(grids[i])
+        loss_patch = 0.0
+        if step >= steps * PATCH_FROM and patches.get(key):
+            pt = patches[key][int(rng.integers(len(patches[key])))]
+            tp = patch_tensors(pt, dev)
+            n = tp["img"].shape[0]
+            op = av.render(car, b, tp["K"], (n, n), bg)
+            Lp, _ = patch_losses(op, tp, cms[i], bg, grids[i], use_lpips=step >= steps * LPIPS_FROM)
+            for k_, v_ in Lp.items():
+                L["close_" + k_] = v_
+            loss_patch = W_PATCH * ((1 - W_SSIM) * Lp["l1"] + W_SSIM * Lp["ssim"] + W_MASK * Lp["mask"]
+                                    + W_LPIPS * Lp.get("lpips", 0.0))
+        loss = (1 - W_SSIM) * L["l1"] + W_SSIM * L["ssim"] + W_MASK * L["mask"] + W_NORMAL * L["normal"] \
+            + loss_part + W_GRID_TV * L["grid_tv"] + loss_lp + loss_patch
         if step > steps * 0.2:
             loss = loss + W_NCONS * L["ncons"]
         if "depth" in L:
@@ -466,22 +740,24 @@ def train(subject: Path, steps=STEPS, log=print):
         loss = loss + COLOR_REG * ((cms[i] - eye) ** 2).sum()
         pose_on = step >= steps * POSE_FROM
         if pose_on:
-            loss = loss + POSE_REG * 1e-3 * (d_pose[i].pow(2).sum() + d_go[i].pow(2).sum() * 4 +
+            loss = loss + POSE_REG * 1e-3 * ((d_pose[i].pow(2).sum(-1) * wj).sum() + d_go[i].pow(2).sum() * 4 +
                                              d_tr[i].pow(2).sum() * 100 + d_ex[i].pow(2).sum() * 0.1)
         if not torch.isfinite(loss):
             log(f"step {step}: loss not finite, skipped")
-            for o in list(opts.values()) + [o_frame, o_pose]:
+            for o in list(opts.values()) + [o_frame, o_grid, o_pose]:
                 o.zero_grad(set_to_none=True)
             continue
         loss.backward()
         for k, v in L.items():
             acc[k] = acc.get(k, 0.0) + float(v.detach())
+            cnt[k] = cnt.get(k, 0) + 1
         # learning-rate decay for positions (as in 3DGS)
         for g in opts["means"].param_groups:
             g["lr"] = lr["means"] * (0.01 ** (step / steps))
         for o in opts.values():
             o.step(); o.zero_grad(set_to_none=True)
         o_frame.step(); o_frame.zero_grad(set_to_none=True)
+        o_grid.step(); o_grid.zero_grad(set_to_none=True)
         if pose_on:
             o_pose.step()
         o_pose.zero_grad(set_to_none=True)
@@ -490,12 +766,12 @@ def train(subject: Path, steps=STEPS, log=print):
         if len(av.params["means"]) != n_before or step % 500 == 0:
             av.update_nn(car)
         if (step + 1) % 500 == 0:
-            log(f"step {step + 1}/{steps}: " + ", ".join(f"{k} {v / 500:.4f}" for k, v in acc.items()) +
+            log(f"step {step + 1}/{steps}: " + ", ".join(f"{k} {v / cnt[k]:.4f}" for k, v in acc.items()) +
                 f", {len(av.params['means'])} discs, {time.time() - t0:.0f}s")
-            acc = {}
+            acc, cnt = {}, {}
     res = dict(params={k: v.detach().cpu() for k, v in av.params.items()}, train=train_keys,
                cms=cms.detach().cpu(), d_go=d_go.detach().cpu(), d_pose=d_pose.detach().cpu(),
-               d_tr=d_tr.detach().cpu(), d_ex=d_ex.detach().cpu())
+               d_tr=d_tr.detach().cpu(), d_ex=d_ex.detach().cpu(), grids=grids.detach().cpu())
     torch.save(res, subject / "avatar" / "avatar.pt")
     log(f"avatar: saved {subject / 'avatar' / 'avatar.pt'} ({len(av.params['means'])} discs)")
     return res
@@ -527,7 +803,14 @@ def evaluate(subject: Path, log=print, n_show=6):
     align_depth(data, fit, model, log)
     size = data["size"]
     rows, stats = [], {"train": [], "test": []}
+    hand_ids = torch.tensor([CLASSES.index("Left_Hand"), CLASSES.index("Right_Hand")], device=dev)
+    patches = build_patches(subject, data, fit, log)
+    close = {"hand": [], "face": []}                    # PSNR of held-out close-ups
+    tiles = []                                          # (detail gain, real, avatar) of held-out close-ups
     ti = {k: i for i, k in enumerate(res["train"])}
+    # judged on the frames this avatar never saw (whatever split it was trained with)
+    data["train"] = [k for k in data["keys"] if k in ti]
+    data["test"] = [k for k in data["keys"] if k not in ti]
     show = data["test"][:: max(1, len(data["test"]) // n_show)][:n_show]
     for split in ("test", "train"):
         for key in data[split]:
@@ -544,16 +827,46 @@ def evaluate(subject: Path, log=print, n_show=6):
             m = (t["person"] * t["valid"]).bool() & (alpha[..., 0] > 0.5)
             if key in ti:
                 cm = res["cms"][ti[key]].to(dev)
+                pred = apply_color(rgb, alpha, cm)
+                if "grids" in res:
+                    pred = apply_grid(res["grids"][ti[key]].to(dev), pred, alpha)
+                pred = pred.clamp(0, 1)
             else:   # held out: only its colour correction (12 numbers) is fitted, by least squares
                 Xa = torch.cat([rgb[m], alpha[m]], -1)
                 cm = torch.linalg.lstsq(Xa, t["img"][m]).solution.T
-            pred = apply_color(rgb, alpha, cm).clamp(0, 1)
+                pred = apply_color(rgb, alpha, cm).clamp(0, 1)
+                for pt in patches.get(key, []):          # same colour correction, full resolution
+                    tp = patch_tensors(pt, dev)
+                    n = tp["img"].shape[0]
+                    op = av.render(car, b, tp["K"], (n, n), bg)
+                    pp = apply_color(op[0][0, ..., :3], op[1][0], cm).clamp(0, 1)
+                    pm = (tp["sure"] * tp["person"]).bool() & (op[1][0][..., 0] > 0.5)
+                    if pm.sum() >= 40:
+                        close["face" if pt["kind"] == "face" else "hand"].append(
+                            float(-10 * torch.log10(((pp[pm] - tp["img"][pm]) ** 2).mean())))
+                    show_p = torch.where(op[1][0] > 0.05, pp, tp["img"])    # avatar over the real background
+                    tile = lambda im: cv2.resize((im * 255).byte().cpu().numpy(), (160, 160), interpolation=cv2.INTER_CUBIC)
+                    tiles.append((pt["gain"], pt["kind"], tile(tp["img"]), tile(show_p)))
             mse = ((pred[m] - t["img"][m]) ** 2).mean()
+            pm = (t["person"] * t["valid"]).bool()
+            ys, xs = torch.nonzero(pm, as_tuple=True)
+            lp = float("nan")
+            if len(ys) >= 100:
+                comp = torch.where(m[..., None], pred, t["img"])[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+                ref = t["img"][ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+                lp = float(lpips_net(dev)(comp.permute(2, 0, 1)[None], ref.permute(2, 0, 1)[None], normalize=True))
             P, a = t["person"].bool() & t["valid"].bool(), (alpha[..., 0] > 0.5) & t["valid"].bool()
             iou = float((P & a).sum() / (P | a).sum().clamp(min=1))
             nm = (t["nw"] > 0) & (alpha[..., 0] > 0.5)
             ang = torch.rad2deg(torch.acos((out[2][0][nm] * t["normal"][nm]).sum(-1).clamp(-1, 1)))
-            stats[split].append((float(-10 * torch.log10(mse)), iou, float(ang.median()) if len(ang) else float("nan")))
+            # hands alone: Sapiens' hand pixels, a little widened (fingers are thin)
+            hm = torch.isin(t["seg"], hand_ids).float()
+            hm = (F.max_pool2d(hm[None, None], 7, 1, 3)[0, 0] > 0) & t["valid"].bool()
+            hpsnr = float("nan")
+            if hm.sum() >= 40:
+                hpsnr = float(-10 * torch.log10(((pred[hm] - t["img"][hm]) ** 2).mean()))
+            stats[split].append((float(-10 * torch.log10(mse)), iou, float(ang.median()) if len(ang) else float("nan"),
+                                 hpsnr, lp))
             if key in show:
                 img = (t["img"] * 255).byte().cpu().numpy()
                 pr = (pred * 255).byte().cpu().numpy()
@@ -563,7 +876,20 @@ def evaluate(subject: Path, log=print, n_show=6):
     for split, s in stats.items():
         s = np.array(s)
         log(f"{split} frames ({len(s)}): PSNR on the person {np.mean(s[:, 0]):.1f} dB, outline IoU "
-            f"{np.mean(s[:, 1]):.3f}, normal error median {np.nanmedian(s[:, 2]):.0f} deg")
+            f"{np.mean(s[:, 1]):.3f}, normal error median {np.nanmedian(s[:, 2]):.0f} deg, "
+            f"PSNR on the hands {np.nanmean(s[:, 3]):.1f} dB ({int(np.sum(~np.isnan(s[:, 3])))} frames with hands), "
+            f"LPIPS on the person {np.nanmean(s[:, 4]):.3f} (lower is better)")
+    for kind, v in close.items():
+        if v:
+            log(f"held-out {kind} close-ups ({len(v)}, full resolution): PSNR {np.mean(v):.1f} dB")
+    if tiles:   # the held-out close-ups with the most detail beyond the map: real | avatar, 4 pairs per row
+        tiles.sort(key=lambda x: -x[0])
+        pick = [x for x in tiles if x[1] != "face"][:12] + [x for x in tiles if x[1] == "face"][:4]
+        pairs = [np.concatenate([a, b], 1) for _, _, a, b in pick]
+        pairs += [np.zeros_like(pairs[0])] * (-len(pairs) % 4)
+        sheet = np.concatenate([np.concatenate(pairs[r:r + 4], 1) for r in range(0, len(pairs), 4)], 0)
+        cv2.imwrite(str(subject / "avatar" / "closeups.jpg"), sheet[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])
+        log(f"held-out close-ups, full resolution (real | avatar): {subject / 'avatar' / 'closeups.jpg'}")
     out = subject / "avatar" / "heldout.jpg"
     cv2.imwrite(str(out), np.concatenate(rows, 0)[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 90])
     log(f"held-out frames (real | avatar | avatar normals | Sapiens normals): {out}")

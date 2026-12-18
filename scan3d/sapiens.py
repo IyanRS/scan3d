@@ -141,7 +141,10 @@ def load_sapiens(subject: Path):
     res = {}
     for f in sorted((subject / "sapiens").glob("*.npz")):
         d = np.load(f)
+        # read each array once: indexing the npz itself re-reads the whole array every time
+        A, normal, seg = d["A"], d["normal"], d["seg"]
+        kp = d["kp"] if "kp" in d.files else None
         for j, fr in enumerate(d["frame"]):
-            res[f"{f.stem}:{int(fr)}"] = (d["A"][j], d["normal"][j].astype(np.float32) / 127, d["seg"][j],
-                                          d["kp"][j] if "kp" in d.files else None)
+            res[f"{f.stem}:{int(fr)}"] = (A[j], normal[j].astype(np.float32) / 127, seg[j],
+                                          None if kp is None else kp[j])
     return res

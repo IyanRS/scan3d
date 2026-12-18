@@ -50,6 +50,8 @@ MIN_CONF = 0.3          # a keypoint counts as seen above this
 MIN_SEEN = 8            # hand keypoints that must be seen to cut out a close-up
 CROP_SCALE = 2.4        # close-up side / hand extent (keeps the wrist and some forearm)
 MIN_SIDE = 40           # px: smallest close-up side in the frame
+EDGE = 0.01             # keypoints this close to the frame edge (fraction of its longer side) are
+                        # dropped: a wrist out of view gets placed on the edge
 
 
 def smplx_hand_points(model) -> dict[str, list[tuple[str, int]]]:
@@ -171,20 +173,37 @@ def run_hand_crops(subject: Path, log=print):
 
 
 def load_hands(subject: Path):
-    """{ 'video:frame': (kp (2,21,3) frame px, box (2,4)) } for the hands cut out as close-ups."""
+    """{ 'video:frame': (kp (2,21,3) frame px, box (2,4)) } for the hands cut out as close-ups.
+    Keypoints on or past the frame edge get confidence 0."""
     res = {}
     for f in sorted((subject / "sapiens_hands").glob("*.npz")) if (subject / "sapiens_hands").exists() else []:
         d = np.load(f)
+        kp, box = d["kp"].copy(), d["box"]
+        obs = subject / "obs" / f"{f.stem}.npz"
+        if obs.exists():
+            w, h = (float(x) for x in np.load(obs, allow_pickle=True)["size"])
+            m = EDGE * max(w, h)
+            off = (kp[..., 0] < m) | (kp[..., 0] > w - m) | (kp[..., 1] < m) | (kp[..., 1] > h - m)
+            kp[..., 2][off] = 0
         for j, fr in enumerate(d["frame"]):
-            res[f"{f.stem}:{int(fr)}"] = (d["kp"][j], d["box"][j])
+            res[f"{f.stem}:{int(fr)}"] = (kp[j], box[j])
     return res
+
+
+def hand_length_px(joints, f, side_axis=-2):
+    """Each hand's length (wrist to middle-finger knuckle) in frame px, from the body model:
+    its 3D length over its distance from the camera. joints (...,55,3) in camera space -> (...,2)
+    for (left, right). Keypoints can't give this reliably: the wrist is often out of view."""
+    w = joints[..., [J["left_wrist"], J["right_wrist"]], :]
+    m = joints[..., [J["left_middle1"], J["right_middle1"]], :]
+    return f * (w - m).norm(dim=-1) / w[..., 2].clamp(min=0.05)
 
 
 @torch.no_grad()
 def hand_report(subject: Path, fit_name="fit.pt", keys=None, log=print):
     """How far the fit's hand joints land from the close-up keypoints, relative to hand size.
 
-    Error per keypoint / hand length (wrist to middle-finger base, as measured). Reports the
+    Error per keypoint / hand length (wrist to middle-finger knuckle, from the fitted model). Reports the
     median and the share within 10% and 20% of the hand length, over all close-up hands."""
     from .body_model import SMPLXLite
     from .outline import frame_focal
@@ -218,9 +237,9 @@ def hand_report(subject: Path, fit_name="fit.pt", keys=None, log=print):
             X = torch.stack([o.joints[0, i] if kind == "joint" else o.vertices[0, i] for kind, i in pts[side]])
             uv = (X[:, :2] / X[:, 2:3] * f + torch.tensor(size, device=dev) / 2).cpu().numpy()
             meas = kp[si]
-            L = np.linalg.norm(meas[0, :2] - meas[HAND_NAMES.index("middle_base"), :2])
+            L = float(hand_length_px(o.joints[0], f)[si])
             ok = meas[:, 2] > MIN_CONF
-            if L < 5 or ok.sum() < MIN_SEEN:
+            if ok.sum() < MIN_SEEN:
                 continue
             r = np.linalg.norm(uv - meas[:, :2], axis=1) / L
             rel.append(np.where(ok, r, np.nan))

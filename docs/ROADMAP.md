@@ -65,6 +65,89 @@ Candidates checked (licence of the code, from GitHub):
 - `gsplat` (Apache-2.0) renders 3D and 2D Gaussians with depth and normals,
   so the trainer can be written on it without non-commercial dependencies.
 
+### Precision and detail (survey of Gaussian avatar work, December 2026)
+
+On footage filmed in the wild, the biggest gains reported come from refining the
+pose of each frame against the images (several dB in published comparisons),
+more than from changes to the Gaussians themselves. In order of expected value:
+
+1. **Finger poses**: fit the fingers to hand keypoints from close-up crops
+   (`scan3d hands`, registration's hand term). *In progress.*
+2. **Earlier joint pose refinement**, held looser at hands and feet, and checked by
+   rendering body-part labels against Sapiens' part labels. *In progress.*
+3. **Per-part skinning for hands**: discs near the fingers only follow the
+   finger they sit on, not an average with the neighbouring fingers.
+4. **Appearance per frame**: a colour grid over position and brightness (bilateral
+   grid) in place of one colour correction, so stage lighting isn't baked in.
+   *In progress.*
+5. Per-pixel confidence (down-weight pixels the model keeps failing to explain).
+6. Full-resolution patches for faces and hands, instead of the whole crop at
+   one resolution.
+7. Part-aware densification: lower split thresholds at hands and face.
+8. Minimum disc size tied to the pixel footprint (anti-aliasing), so far shots
+   don't create needle-thin discs.
+9. Perceptual loss (LPIPS, BSD-2) after warm-up. *In progress.*
+10. Learned skinning weights, then pose-dependent offsets (wrinkles, muscles).
+11. Ordinal depth losses, and keeping the gradients of each loss to the
+    parameters it should move.
+12. Later: diffusion refinement of unseen areas, TSDF meshing (Open3D, MIT), and
+    estimating the body under clothes from the clothed mesh (e.g. ETCH, MIT).
+
+### Colour without the light
+
+Goal: each surface's own colour as it would look in daylight, with the light of each
+shot taken out. Planned after the 600-frame comparison:
+
+1. **Light per frame on the surface normals**: a few numbers per frame (spherical
+   harmonics, 9 per colour channel), applied at Sapiens' normal for each pixel (the
+   avatar's own normals where Sapiens has none). The avatar's colours are what's left.
+   Work in linear light, not in the video's gamma-encoded values, so light and colour
+   multiply. Each channel counts in proportion to the light it received; overexposed
+   pixels and shine (moving highlights) are left out.
+2. **Overall tint from a white reference**: the brightest, least-coloured surface on
+   the person (a white shirt, say) is taken to be white. It needs no single frame where
+   it looks white: it has one colour all video long, and in each frame it shares the
+   light with the skin.
+3. **Overall tint from skin colour**: the average skin colour over the body has to land
+   where real people's skin lands in daylight. Applied to the average, never to each
+   spot, so lips, flushed cheeks, veins, tattoos and makeup keep their colour.
+4. The two tint estimates are combined by how sure each one is; if they disagree the
+   tool says so, and an optional setting names the region that is white.
+5. Check: a held-out frame should be reproducible by fitting only its light.
+
+The pieces are in `scan3d/light.py` (not yet used by the avatar), checked by
+`tests/light_term.py` on synthetic bodies under coloured lights, with 8-bit clipped
+video and 10-degree normal errors. Light on the normals: 0.10 vs 0.15 colour error per
+spot (log colour ratios) for one gain per frame. Overall tint, skin and white top end up
+within about 0.1 of their daylight colour with a white reference, under a lamp, a purple
+stage light or a green cast, for light, medium and dark skin. With skin alone the
+green-magenta error stays under 0.02, while warm-cool can stay off by up to 0.75 under
+a lamp, as expected. A bluish "white" (optical brighteners) costs about 0.05.
+
+What real skin colour covers (International Skin Spectra Archive, Lu et al.,
+Scientific Data 2025, doi:10.1038/s41597-025-04857-5; 15,256 spectrometer readings of
+2,107 people in eight groups, D65). Only these derived numbers are used; the dataset
+itself is not in this repository (its record lists no licence).
+
+- In log colour ratios (ln R/G, ln B/G, linear sRGB): mean (0.527, -0.401); main
+  axis (-0.584, 0.812), which runs warm to cool; cross axis (0.812, 0.584), green to
+  magenta.
+- One person's average skin, 1st to 99th percentile: -0.29 to +0.20 along the main
+  axis, -0.12 to +0.18 across. Darker skin sits toward the warm end (down to -0.54 in
+  the African group, which the authors say is under-represented, so the band gets a
+  margin there). Body locations within one person differ by about 0.07-0.09 (sd).
+- Shift caused by light, with the camera balanced for daylight: 2500 K -1.96,
+  3500 K -0.97, 4000 K -0.69, 5000 K -0.32, 10000 K +0.37 (all along the main axis);
+  a purple stage light about +1.4 across, a mild green cast -0.3 across.
+- So the skin prior pins green-magenta tints tightly and rules out light warmer than
+  about 4000 K or cooler than about 10000 K; between those, warmer light and darker
+  skin look alike, and the white reference decides.
+
+Licences to keep in mind: Multi-HMR (NAVER terms), Sapiens 2 (custom licence that
+forbids, among other things, identification and biometric processing) and SMPL-X
+(non-commercial) are downloaded by users themselves and never shipped. Hand
+models with MANO-only weights (HaMeR, WiLoR) are avoided for the same reason.
+
 ## Principles
 
 - Everything runs locally.

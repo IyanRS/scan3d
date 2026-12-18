@@ -129,7 +129,8 @@ def load_scene(subject: Path):
     shape = (H // STORE, W // STORE)
     for f in sorted((subject / "scene").glob("*.npz")) if (subject / "scene").exists() else []:
         d = np.load(f)
+        held_all, blend = d["held"], d["blend"]          # read once, not once per frame
         for j, fr in enumerate(d["frame"]):
-            held = np.unpackbits(d["held"][j])[:shape[0] * shape[1]].reshape(shape).astype(bool)
-            res[f"{f.stem}:{int(fr)}"] = (held, float(d["blend"][j]))
+            held = np.unpackbits(held_all[j])[:shape[0] * shape[1]].reshape(shape).astype(bool)
+            res[f"{f.stem}:{int(fr)}"] = (held, float(blend[j]))
     return res
