@@ -51,6 +51,9 @@ class BodyOutput:
     vertices: torch.Tensor  # (B, V, 3)
     joints: torch.Tensor    # (B, 55, 3)
     landmarks: torch.Tensor  # (B, L, 3) named surface points, see LANDMARKS
+    Tv: torch.Tensor | None = None       # (B, V, 4, 4) per-vertex skinning transform (with lbs=True)
+    v_unposed: torch.Tensor | None = None  # (B, V, 3) rest-space vertices with shape, expression and
+                                           # pose correctives, before skinning (with lbs=True)
 
 
 NUM_EXPR = 50          # SMPL-X ships 100; the first 50 carry nearly all the variation
@@ -123,12 +126,14 @@ class SMPLXLite(torch.nn.Module):
         return v, j
 
     def forward(self, betas, global_orient, body_pose, transl=None, extra=None,
-                offsets=None, expr=None) -> BodyOutput:
+                offsets=None, expr=None, lbs=False) -> BodyOutput:
         """betas (B,nb); global_orient (B,3); body_pose (B,21,3); transl (B,3);
         extra (B,33,3): jaw, left eye, right eye, left hand (15), right hand (15),
         flat-hand convention (zeros = open flat hands); offsets (V,3) or (B,V,3):
         personal detail added to the rest mesh after the skeleton is placed;
-        expr (B,ne): facial expression (moves face vertices, not the skeleton)."""
+        expr (B,ne): facial expression (moves face vertices, not the skeleton);
+        lbs: also return the skinning transforms (translation included) and the
+        unposed vertices, so points near the body can be carried along with it."""
         B = global_orient.shape[0]
         if betas.shape[0] == 1 and B > 1:
             betas = betas.expand(B, -1)
@@ -173,6 +178,11 @@ class SMPLXLite(torch.nn.Module):
         if transl is not None:
             verts = verts + transl[:, None]
             joints = joints + transl[:, None]
+        if lbs:
+            if transl is not None:
+                Tv = Tv.clone()
+                Tv[..., :3, 3] = Tv[..., :3, 3] + transl[:, None]
+            return BodyOutput(verts, joints, verts[:, self.landmark_ids], Tv, v_posed)
         return BodyOutput(verts, joints, verts[:, self.landmark_ids])
 
     def convert_betas(self, betas, source: "SMPLXLite"):

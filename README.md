@@ -34,6 +34,15 @@ If drive C is short on space, set `$env:TMP` to a folder on D before installing.
    The YOLO person tracker (about 25 MB) downloads itself the first time you run `add`.
 2. **Get the SMPL-X body model.** This takes a free registration, so it can't be downloaded automatically. Register at <https://smpl-x.is.tue.mpg.de>, download "SMPL-X v1.1 (NPZ)", and copy `SMPLX_NEUTRAL.npz` (optionally also `SMPLX_MALE.npz` and `SMPLX_FEMALE.npz`) into `models\smplx\`.
 
+### The Gaussian avatar step (`avatar`)
+
+This step uses [gsplat](https://github.com/nerfstudio-project/gsplat) (Apache-2.0, installed by `requirements.txt`). gsplat compiles its CUDA kernels the first time it runs, which takes about 10 minutes once. On Windows that needs:
+
+- **Visual Studio with "Desktop development with C++"** (found automatically with `vswhere`).
+- **A CUDA toolkit with the same major version as PyTorch** (13.x for the `cu130` build above) that supports your Visual Studio. Visual Studio 2026 needs CUDA 13.2 or newer. The toolkit can sit anywhere: it is found from the `CUDA_PATH_V13_*` variables its installer sets, even in a terminal opened before the install.
+
+`scan3d` sets up the compiler environment for its own process (it changes no system settings). `scan3d setup` also applies three small Windows build fixes to the installed gsplat 1.5.3: it drops a GCC-only flag and removes a `const` from two template instantiations that MSVC can't link. It's safe to run again, and needs running again after reinstalling gsplat.
+
 ## Use
 
 ```powershell
@@ -48,6 +57,13 @@ If drive C is short on space, set `$env:TMP` to a folder on D before installing.
 
 # 3. Open the result in Blender (also saved as subjects\alex\export\scan.blend)
 .\.venv\Scripts\python.exe -m scan3d blender alex
+```
+
+**Experimental: reconstruction-first avatar.** After `add`, this builds a clothed, haired 3D reconstruction of the person from all frames. It uses 2D Gaussian discs that follow the fitted body's pose, trained on the frames and on Sapiens depth and normals. See [docs/ROADMAP.md](docs/ROADMAP.md).
+
+```powershell
+.\.venv\Scripts\python.exe -m scan3d register alex   # Sapiens maps, cameras, per-frame body pose
+.\.venv\Scripts\python.exe -m scan3d avatar alex     # about 25 min; writes subjects\alex\avatar\turntable.jpg and heldout.jpg
 ```
 
 You can also run the steps one at a time: `add`, `fit`, `hair [--describe]`, `export`. Add `--help` to any command for its options.

@@ -10,6 +10,8 @@
   export NAME                write body.npz / body.obj / measurements / hair.json
   update NAME VIDEO...       add + fit + hair + export in one go
   blender NAME               open Blender and build the body + hair groom
+  register NAME              Sapiens maps + per-frame camera and pose (for avatar)
+  avatar NAME [--eval-only]  train the Gaussian avatar (experimental, needs gsplat)
 """
 from __future__ import annotations
 
@@ -45,6 +47,12 @@ def cmd_setup(a):
     have = sorted(x.name for x in SMPLX_DIR.glob("SMPLX_*.npz"))
     print(f"SMPL-X models in {SMPLX_DIR}: {have or 'NONE - see README (needs free registration)'}")
     print("YOLO weights download automatically the first time you run `add`.")
+    try:
+        from . import gsplat_env
+        for f in gsplat_env.patch():
+            print(f"patched  gsplat/{f} (Windows build fix)")
+    except ImportError:
+        print("gsplat not installed: the avatar step won't be available")
 
 
 def cmd_enroll(a):
@@ -185,6 +193,14 @@ def cmd_shape(a):
     run_shape(subject_dir(a.name), epochs=a.epochs)
 
 
+def cmd_avatar(a):
+    from .avatar import evaluate, run_avatar
+    if a.eval_only:
+        evaluate(subject_dir(a.name))
+    else:
+        run_avatar(subject_dir(a.name), steps=a.steps)
+
+
 def cmd_hair(a):
     from .hair import run_hair
     run_hair(subject_dir(a.name), describe=a.describe)
@@ -266,6 +282,10 @@ def main(argv=None):
     s.add_argument("name"); s.set_defaults(fn=cmd_register)
     s = sub.add_parser("shape", help="fit the body shape (betas + smooth surface detail) to all frames")
     s.add_argument("name"); s.add_argument("--epochs", type=int, default=60); s.set_defaults(fn=cmd_shape)
+    s = sub.add_parser("avatar", help="Gaussian avatar of the person as filmed (clothes and hair included)")
+    s.add_argument("name"); s.add_argument("--steps", type=int, default=15000)
+    s.add_argument("--eval-only", action="store_true", help="only judge and render a trained avatar")
+    s.set_defaults(fn=cmd_avatar)
     s = sub.add_parser("fit"); s.add_argument("name"); fit_args(s); s.set_defaults(fn=cmd_fit)
     s = sub.add_parser("hair"); s.add_argument("name")
     s.add_argument("--describe", action="store_true",
