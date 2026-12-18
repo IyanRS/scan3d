@@ -139,7 +139,10 @@ class Observations:
         ys = sq[1] + (np.arange(S) + 0.5) * scale
         in_frame = ((ys[:, None] >= 0) & (ys[:, None] < size[1]) &
                     (xs[None] >= 0) & (xs[None] < size[0]))
-        dt = cv2.distanceTransform((1 - person).astype(np.uint8), cv2.DIST_L2, 5) / S
+        if person.any():
+            dt = cv2.distanceTransform((1 - person).astype(np.uint8), cv2.DIST_L2, 5) / S
+        else:   # no person pixels (failed segmentation): no silhouette constraint, not an infinite one
+            dt = np.zeros(person.shape, np.float32)
         dt[~in_frame] = 0
         dt = cv2.resize(dt, (DT_RES, DT_RES), interpolation=cv2.INTER_AREA)
         def sample(mask, n):

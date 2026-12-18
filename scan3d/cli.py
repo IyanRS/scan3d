@@ -159,13 +159,20 @@ def cmd_sapiens(a):
     run_sapiens(subject_dir(a.name))
 
 
+def sapiens_stale(sub):
+    """True if some video's Sapiens maps don't cover exactly its observed frames."""
+    for f in (sub / "obs").glob("*.npz"):
+        s = sub / "sapiens" / f.name
+        if not s.exists() or list(np.load(s)["frame"]) != list(np.load(f, allow_pickle=True)["frame"]):
+            return True
+    return False
+
+
 def cmd_camera(a):
     from .sapiens import run_sapiens
     from .camera import run_camera
     sub = subject_dir(a.name)
-    obs = {f.stem for f in (sub / "obs").glob("*.npz")}
-    done = {f.stem for f in (sub / "sapiens").glob("*.npz")} if (sub / "sapiens").exists() else set()
-    if obs - done:
+    if sapiens_stale(sub):
         run_sapiens(sub)
     run_camera(sub)
 
@@ -179,9 +186,7 @@ def cmd_register(a):
     from .sapiens import run_sapiens
     from .register import run_register
     sub = subject_dir(a.name)
-    obs = {f.stem for f in (sub / "obs").glob("*.npz")}
-    done = {f.stem for f in (sub / "sapiens").glob("*.npz")} if (sub / "sapiens").exists() else set()
-    if obs - done:
+    if sapiens_stale(sub):
         run_sapiens(sub)
     from .scene import run_scene
     run_scene(sub)

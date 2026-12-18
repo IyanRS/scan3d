@@ -176,6 +176,21 @@ def _upright(kp):
     return np.degrees(np.arctan2(abs(v[0]), -v[1])) < 25 if np.linalg.norm(v) > 1 else False
 
 
+def pick_frames(sizes, n):
+    """Indices of n frames out of len(sizes) (in time order): half spread evenly over
+    time, so every shot and angle is represented, half the frames where the person
+    is largest, since close-ups carry the most detail."""
+    sizes = np.asarray(sizes, float)
+    if len(sizes) <= n:
+        return np.arange(len(sizes))
+    keep = set(np.linspace(0, len(sizes) - 1, n // 2).astype(int).tolist())
+    for k in np.argsort(-sizes, kind="stable"):
+        if len(keep) >= n:
+            break
+        keep.add(int(k))
+    return np.array(sorted(keep))
+
+
 def observe_video(det: Detectors, path: Path, subject: Path, sample_fps=3.0,
                   max_frames=150, max_head_crops=20, force=False, progress=print):
     vid = video_id(path)
@@ -210,7 +225,7 @@ def observe_video(det: Detectors, path: Path, subject: Path, sample_fps=3.0,
     if vetoed:
         progress(f"  dropped {len(vetoed)} frames whose face did not match")
     if len(todo) > max_frames * 2:  # thin out before the expensive pass
-        todo = [todo[k] for k in np.linspace(0, len(todo) - 1, max_frames * 2).astype(int)]
+        todo = [todo[k] for k in pick_frames([s["sq"][2] - s["sq"][0] for s in todo], max_frames * 2)]
     want = {s["frame"]: s for s in todo}
 
     progress(f"{path.name}: pass 2 (pose + segmentation on {len(want)} frames)")
@@ -263,7 +278,7 @@ def observe_video(det: Detectors, path: Path, subject: Path, sample_fps=3.0,
         progress(f"{path.name}: no usable frames")
         return None
     if n > max_frames:
-        keep = np.linspace(0, n - 1, max_frames).astype(int)
+        keep = pick_frames([q[2] - q[0] for q in rec["sq"]], max_frames)
         rec = {k: [v[j] for j in keep] for k, v in rec.items()}
     _save_head_crops(det, heads, subject / "hair_crops" / vid, max_head_crops)
 

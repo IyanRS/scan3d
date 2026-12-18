@@ -69,7 +69,7 @@ def _held_mask(yres, P):
 def blend_scores(video, frames, read_frames):
     fps = cv2.VideoCapture(video).get(cv2.CAP_PROP_FPS) or 30.0
     BLEND_OFFS = sorted({max(1, round(t * fps)) for t in BLEND_OFFS_S})
-    want = sorted({f + s * o for f in frames for o in (0,) + BLEND_OFFS for s in (-1, 1)})
+    want = sorted({f + s * o for f in frames for o in (0, *BLEND_OFFS) for s in (-1, 1)})
     small = {}
     for i, bgr in read_frames(video, [x for x in want if x >= 0]):
         small[i] = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB), (128, 96),

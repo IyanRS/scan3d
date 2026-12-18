@@ -144,15 +144,18 @@ def usable_keys(subject: Path, fit, sap):
 def build_data(subject: Path, fit, model, log=print):
     """Per-frame crops, masks, Sapiens normals and depth at map resolution; cached in avatar/data.pt."""
     out = subject / "avatar" / "data.pt"
+    sap = load_sapiens(subject)
+    keys, scene = usable_keys(subject, fit, sap)
     if out.exists():
-        return torch.load(out, weights_only=False)
+        data = torch.load(out, weights_only=False)
+        if data["keys"] == keys:
+            return data
+        log("avatar: the registered frames changed, rebuilding the frame data")
     out.parent.mkdir(exist_ok=True)
     from .camera import _pointmap_model
     from .scene import limit_held
     from .texture import read_frames
     dev = model.v_template.device.type
-    sap = load_sapiens(subject)
-    keys, scene = usable_keys(subject, fit, sap)
     pm = _pointmap_model(dev)
     mean = torch.tensor([0.485, 0.456, 0.406], device=dev).view(1, 3, 1, 1)
     std = torch.tensor([0.229, 0.224, 0.225], device=dev).view(1, 3, 1, 1)
