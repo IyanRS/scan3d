@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -59,6 +60,21 @@ def smplx_path(gender: str = "neutral") -> Path:
             f"into {SMPLX_DIR}."
         )
     return p
+
+
+def find_blender() -> str:
+    """SCAN3D_BLENDER if set, else blender on the PATH, else the usual install folders (own installer, Steam)."""
+    found = os.environ.get("SCAN3D_BLENDER") or shutil.which("blender")
+    if found:
+        return found
+    if os.name == "nt":
+        roots = [Path(f"{c}:/") for c in "CDEFGH" if Path(f"{c}:/").exists()]
+        spots = [p for r in roots for pat in ("Program Files/Blender Foundation/Blender*/blender.exe",
+                 "SteamLibrary/steamapps/common/Blender/blender.exe",
+                 "Program Files (x86)/Steam/steamapps/common/Blender/blender.exe") for p in sorted(r.glob(pat))]
+        if spots:
+            return str(spots[-1])
+    return "blender"
 
 
 def subject_dir(name: str) -> Path:

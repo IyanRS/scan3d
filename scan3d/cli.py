@@ -1,4 +1,4 @@
-﻿"""Command line: python -m scan3d <command> ...
+"""Command line: python -m scan3d <command> ...
 
   setup                      download the small detector/segmenter weights
   enroll NAME --photos ...   teach the tool who NAME is from face photos
@@ -13,6 +13,8 @@
   register NAME              Sapiens maps + per-frame camera and pose (for avatar)
   hands NAME [FIT...]        hand close-up keypoints; finger error of fits
   avatar NAME [--eval-only]  train the Gaussian avatar (experimental, needs gsplat)
+  compare NAME TAG...        test runs of the avatar (avatar --tag) side by side
+  mesh NAME [--voxel M]      the avatar as a coloured mesh (mesh.ply, clothes and hair included)
 """
 from __future__ import annotations
 
@@ -25,9 +27,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .paths import DOWNLOADS, MODELS, ROOT, SMPLX_DIR, subject_dir
+from .paths import DOWNLOADS, MODELS, ROOT, SMPLX_DIR, find_blender, subject_dir
 
-DEFAULT_BLENDER = r"D:\SteamLibrary\steamapps\common\Blender\blender.exe"
 
 
 def cmd_setup(a):
@@ -213,10 +214,35 @@ def cmd_shape(a):
 
 def cmd_avatar(a):
     from .avatar import evaluate, run_avatar
+    settings = {}
+    for kv in a.set or []:
+        k, sep, v = kv.partition("=")
+        if not sep:
+            raise SystemExit(f"--set wants NAME=VALUE, got {kv!r}")
+        settings[k.strip()] = v.strip()
     if a.eval_only:
-        evaluate(subject_dir(a.name))
-    else:
-        run_avatar(subject_dir(a.name), steps=a.steps)
+        evaluate(subject_dir(a.name), tag=a.tag, quick=a.quick, settings=settings)
+    elif not run_avatar(subject_dir(a.name), steps=a.steps, fresh=a.fresh, tag=a.tag, settings=settings,
+                        quick=a.quick):
+        raise SystemExit(3)      # paused: not finished, so a script running steps after this one stops here
+
+
+def cmd_compare(a):
+    from .avatar import compare_runs
+    compare_runs(subject_dir(a.name), a.tags)
+
+
+def cmd_pause(a):
+    from .avatar import PAUSE_FILE
+    folder = subject_dir(a.name) / "avatar"
+    (folder / PAUSE_FILE).touch()
+    print(f"asked the avatar training of {a.name} to save its state and stop (within a step or two); "
+          f"`avatar {a.name}` with the same --steps continues it")
+
+
+def cmd_mesh(a):
+    from .mesh import run_mesh
+    run_mesh(subject_dir(a.name), voxel=a.voxel)
 
 
 def cmd_hair(a):
@@ -254,7 +280,7 @@ def cmd_blender(a):
     if not (exp / "body.npz").exists():
         sys.exit("run `export` first")
     script = ROOT / "blender" / "import_scan.py"
-    subprocess.Popen([a.blender, "--python", str(script), "--", str(exp)])
+    subprocess.Popen([a.blender or find_blender(), "--python", str(script), "--", str(exp)])
 
 
 def main(argv=None):
@@ -306,7 +332,26 @@ def main(argv=None):
     s = sub.add_parser("avatar", help="Gaussian avatar of the person as filmed (clothes and hair included)")
     s.add_argument("name"); s.add_argument("--steps", type=int, default=15000)
     s.add_argument("--eval-only", action="store_true", help="only judge and render a trained avatar")
+    s.add_argument("--fresh", action="store_true",
+                   help="start over, ignoring a saved training state (by default a paused or interrupted run "
+                        "continues from its last save)")
+    s.add_argument("--tag", help="a test run: kept in avatar/runs/TAG/, leaving the main avatar alone")
+    s.add_argument("--set", action="append", metavar="NAME=VALUE",
+                   help="change one of scan3d/avatar.py's constants for this run (repeatable), e.g. "
+                        "--set HAND_SURFACE=0")
+    s.add_argument("--quick", action="store_true", help="score only the held-out frames")
     s.set_defaults(fn=cmd_avatar)
+    s = sub.add_parser("compare", help="scores and pictures of avatar test runs side by side")
+    s.add_argument("name"); s.add_argument("tags", nargs="+")
+    s.set_defaults(fn=cmd_compare)
+    s = sub.add_parser("pause", help="make a running avatar training save its state and stop; "
+                                     "`avatar NAME` continues it later (exit code 3 while paused)")
+    s.add_argument("name")
+    s.set_defaults(fn=cmd_pause)
+    s = sub.add_parser("mesh", help="the trained avatar as a coloured mesh, for Blender")
+    s.add_argument("name")
+    s.add_argument("--voxel", type=float, default=0.003, help="detail size in metres (default 0.003)")
+    s.set_defaults(fn=cmd_mesh)
     s = sub.add_parser("fit"); s.add_argument("name"); fit_args(s); s.set_defaults(fn=cmd_fit)
     s = sub.add_parser("hair"); s.add_argument("name")
     s.add_argument("--describe", action="store_true",
@@ -320,7 +365,7 @@ def main(argv=None):
     s.add_argument("--describe", action="store_true")
     s.set_defaults(fn=cmd_update)
     s = sub.add_parser("blender"); s.add_argument("name")
-    s.add_argument("--blender", default=DEFAULT_BLENDER)
+    s.add_argument("--blender", help="path to blender (default: SCAN3D_BLENDER, the PATH, or the usual folders)")
     s.set_defaults(fn=cmd_blender)
     a = p.parse_args(argv)
     a.fn(a)

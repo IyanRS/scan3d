@@ -283,8 +283,8 @@ def main():
           and e_fit < 0.6 * e_base and e_fit2 <= e_fit + 0.2)
     print("SYNTHETIC TEST", "PASSED" if ok else "FAILED")
     if "--blender" in sys.argv:
-        blender = r"D:\SteamLibrary\steamapps\common\Blender\blender.exe"
-        subprocess.run([blender, "--background", "--factory-startup", "--python",
+        from scan3d.paths import find_blender
+        subprocess.run([find_blender(), "--background", "--factory-startup", "--python",
                         str(ROOT / "blender" / "import_scan.py"), "--", str(exp)], check=True)
     sys.exit(0 if ok else 1)
 
