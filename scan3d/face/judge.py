@@ -99,7 +99,7 @@ def mouth_score(sub, fit, skin, tag="held", **k):
         N = 280
         mm = bx[2] / N * s.mm("L")[i]
         a, b = (np.log(lin(cv2.GaussianBlur(q, (0, 0), .25 / mm)[..., ::-1] / 255.) + EPS).mean(2)
-            for q in (photo(im, k, bx, N), p.paint(i, bx, N, c)))
+            for q in (photo(im, k, bx, N), p.paint(i, bx, N, c, sun=p.sun(i, im))))
         l = label_in(l0, bx, N)
         t = np.isin(l, (26, 27)).astype(np.uint8)
         m = (cv2.dilate(t, np.ones((3, 3), np.uint8), iterations=int(1.5 / mm)) > 0) & ~np.isin(l, (24, 25, 28))
@@ -130,7 +130,7 @@ def mouth_brightness(sub, fit, skin, tag="held"):
         N = 160
         kind, n, back, W, opn, _ = p.mouth(i, bx, N)
         a = np.log(lin(photo(im, k, bx, N)[..., ::-1] / 255.) + EPS).mean(2)
-        b = np.log(lin(p.paint(i, bx, N, c)[..., ::-1] / 255.) + EPS).mean(2)
+        b = np.log(lin(p.paint(i, bx, N, c, sun=p.sun(i, im))[..., ::-1] / 255.) + EPS).mean(2)
         l = label_in(l0, bx, N)
         K, w = kind.cpu().numpy(), W.cpu().numpy()
         er = lambda m: cv2.erode(m.astype(np.uint8), np.ones((3, 3))) > 0

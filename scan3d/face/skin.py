@@ -11,6 +11,7 @@ from ..facefit import Model, Pixels, normals
 from .common import EPS, F0, LOOP, MP, State, T64, cu, enc, gl, lids_of, lin
 from .heads import Crops
 from .lids import Rig
+from .shade import Blockers, smoother, solve, sphere
 
 SPLIT = 25.0                                         # map pixels (at 2048): coarser colour is averaged, finer comes from the sharpest shots
 RES = 1024                                           # size of the pictures in which shifts are measured
@@ -84,20 +85,21 @@ def blur(x, s):
 def bake(S, FL=None, T=2048, final=True, power=5):
     """The skin map at T x T from every shot, S as from setup, FL each shot's measured shifts. Not final: the plain common skin,
     where it was seen, and each shot's light. power: how strongly the sharpest agreeing shot wins the fine detail."""
-    d, M, F, s, q, z, nr, fc = S
+    d, M, F, s, q, z, nr, fc, Pp = S
     fcs = M.faces.int()[M.use[M.faces].all(1)].contiguous()
     uvf = M.uvf[M.use[M.faces].all(1)].contiguous()
     uv = torch.cat([M.uv * 2 - 1, torch.zeros_like(M.uv[:, :1]), torch.ones_like(M.uv[:, :1])], 1)[None].contiguous()
     rt, _ = dr.rasterize(gl(), uv, uvf, (T, T))
     on = rt[0, ..., 3] > 0
     N = len(s)
-    L, Wt, Q, Nr = [], [], [], []
+    L, Wt, Q, PN = [], [], [], []
+    m1 = T // 512                                    # the light is worked out on a map of 512
     for i in range(N):
         im, k = native(d.sub, str(d.names[s[i]]))
         r, _ = dr.rasterize(gl(), clip_of(q[i], z[i]), fcs, (1024, 1024))
         zi, _ = dr.interpolate(z[i][None, :, None].contiguous(), r, fcs)
         zi = torch.where(r[..., 3:] > 0, zi, torch.full_like(zi, 1e6))
-        a, _ = dr.interpolate(torch.cat([q[i], z[i][:, None], fc[i][:, None], nr[i]], 1)[None].contiguous(), rt, fcs)
+        a, _ = dr.interpolate(torch.cat([q[i], z[i][:, None], fc[i][:, None], Pp[i].float(), nr[i]], 1)[None].contiguous(), rt, fcs)
         a = a[0]
         g = torch.stack([(2 * a[..., 0] + 1) / 512 - 1, (2 * a[..., 1] + 1) / 512 - 1], 2)[None]
         g0 = g
@@ -116,33 +118,47 @@ def bake(S, FL=None, T=2048, final=True, power=5):
         L.append(c.half().cpu())
         Wt.append(w.half().cpu())
         Q.append(f_)
-        Nr.append(torch.nn.functional.normalize(a[..., 4:7], dim=2).half().cpu())
+        a = a[::m1, ::m1]
+        PN.append(torch.cat([a[..., 4:7], torch.nn.functional.normalize(a[..., 7:10], dim=2)], 2).cpu())
     Q = np.array(Q)
     print(f"sampled {N} frames, native px per mm 10/50/90/max {np.percentile(Q, [10, 50, 90, 100]).round(2)}",
         flush=True)
-    # light: per frame and colour, smooth in surface direction, solved with the skin colour on a coarse grid
-    st = max(1, T // 256)
-    k_ = (slice(None, None, st), slice(None, None, st))
-    on_ = on[k_]
-    l = torch.stack([x[(slice(None),) + k_] for x in L]).cuda().float()[:, :, on_]
-    w = torch.stack([x[k_] for x in Wt]).cuda().float()[:, on_]
-    B = Pixels.shading_basis(torch.stack([x[k_] for x in Nr]).cuda().float()[:, on_])
-    dark = (l.exp().mean(1) > .012) & (l.exp().amax(1) < .92)
-    w = w * dark
-    rob = torch.ones_like(w)
-    a = torch.zeros(3, l.shape[2], device="cuda")
-    I = torch.eye(16, device="cuda")
-    for r in range(12):
-        W = w * rob
-        At = torch.einsum("nti,nt,ntj->nij", B, W, B) + I * (2e-2 * W.sum(1).clamp_min(1))[:, None,
-            None] * torch.tensor([0.] + [1.] * 15, device="cuda")
-        At = At + I * 1e-4
-        c = torch.linalg.solve(At, torch.einsum("nti,nt,nct->nic", B, W, l - a))
-        sh = torch.einsum("nti,nic->nct", B, c)
+    # light: per frame, from many directions the head can block, solved in turns with the skin colour on a coarse grid
+    st = T // 128
+    ks = (slice(None, None, st), slice(None, None, st))
+    on_ = on[ks]
+    l = torch.stack([x[(slice(None),) + ks] for x in L]).cuda().float()[:, :, on_].transpose(1, 2)
+    w = torch.stack([x[ks] for x in Wt]).cuda().float()[:, on_]
+    w = w * (l.exp().mean(2) > .012) * (l.exp().amax(2) < .92)
+    D = sphere()
+    smooth = smoother(D)
+    eye = (M.faces >= 3931).all(1)
+    solid = M.faces[M.use[M.faces].all(1) | eye].int().contiguous()
+    block = lambda i: Blockers(Pp[i].float(), solid, D)
+    R = torch.stack([block(i).reach(*PN[i][::4, ::4].cuda()[on_].split(3, 1)) for i in range(N)])
+    al = torch.full((l.shape[1], 3), -1.5, device="cuda")
+    x = None
+    for r in range(10):
+        x = solve(R, l - al, w, smooth, x, 12 if r == 0 else 3)
+        sh = (R @ x).clamp_min(1e-3).log()
+        sh = sh - (sh * w[..., None]).sum((0, 1)) / w.sum()      # overall, light averages to white
         e = l - sh
-        a = (W[:, None] * e).sum(0) / W.sum(0).clamp_min(1e-4)
-        rob = 1 / (1 + ((e - a).pow(2).mean(1).sqrt() / .15) ** 2)
-    c[:, 0] -= c[:, 0].mean(0)                       # overall, light averages to white
+        rob = w
+        for _ in range(4):
+            al = (e * rob[..., None]).sum(0) / rob.sum(0).clamp_min(1e-4)[:, None]
+            rob = w / (1 + ((e - al).pow(2).mean(2).sqrt() / .15) ** 2)
+    level = ((R @ x).clamp_min(1e-3).log() * w[..., None]).sum((0, 1)) / w.sum()
+    del R
+    lights = x
+    # the light on the skin, as a small map per frame, carried a little past the edges of the map
+    o1 = on[::m1, ::m1]
+    Sh = []
+    for i in range(N):
+        y = torch.zeros(3, *o1.shape, device="cuda")
+        y[:, o1] = (block(i).shade(*PN[i].cuda()[o1].split(3, 1), x[i]) - level).T
+        soft = lambda sg: blur(y * o1, sg) / blur(o1[None].float(), sg).clamp_min(1e-3)
+        y = torch.where(o1, soft(2.), soft(3.))      # no fine detail comes from the light
+        Sh.append(y.half().cpu())
     # merge: robust mean of everything first, each frame's own slow leftover (soft shadow) taken against it, then detail from
     # the sharpest views
     qual = torch.tensor((Q / Q.max()), device="cuda").float()
@@ -150,9 +166,8 @@ def bake(S, FL=None, T=2048, final=True, power=5):
     mm_ = T / 2048
 
     def frame(i):
-        n_ = Nr[i].cuda().float()
-        x = L[i].cuda().float() - torch.einsum("xyi,ic->cxy", Pixels.shading_basis(n_), c[i])
-        return x, Wt[i].cuda().float() * ((L[i].cuda().float().exp().amax(0) < .92))
+        y = torch.nn.functional.interpolate(Sh[i].cuda().float()[None], size=(T, T), mode="bilinear", align_corners=False)[0]
+        return L[i].cuda().float() - y, Wt[i].cuda().float() * ((L[i].cuda().float().exp().amax(0) < .92))
     for r in range(4):
         num, den = torch.zeros(3, T, T, device="cuda"), torch.zeros(1, T, T, device="cuda")
         for i in range(N):
@@ -170,7 +185,7 @@ def bake(S, FL=None, T=2048, final=True, power=5):
             den += w
         mean = num / den.clamp_min(1e-4)
     if not final:
-        return mean, den[0] > .05, c
+        return mean, den[0] > .05, Sh
     seen = den[0] > .05
     num, den = torch.zeros(3, T, T, device="cuda"), torch.zeros(1, T, T, device="cuda")
     best = torch.zeros(T, T, device="cuda")
@@ -210,7 +225,7 @@ def bake(S, FL=None, T=2048, final=True, power=5):
     G = lambda x: x.permute(1, 2, 0).cpu().numpy()
     print(f"seen {float(seen.sum() / on.sum()):.0%} of the head, {len(torch.unique(bi)) - 1} shots give detail", flush=True)
     return dict(log=G(y).astype(np.float16), seen=seen.cpu().numpy(), who=bi.cpu().numpy().astype(np.int16),
-        frames=d.names[s], light=c.cpu().numpy(), ppmm=Q)
+        frames=d.names[s], light=lights.cpu().numpy(), ppmm=Q)
 
 
 def setup(sub, name):
@@ -231,7 +246,7 @@ def setup(sub, name):
         flush=True)
     nr = normals(Pp, M.faces)
     fc = -(torch.einsum("nij,nvj->nvi", F.R, nr) * C).sum(2) / C.norm(dim=2)
-    return d, M, F, s, (q + dd).float(), C[..., 2].float(), nr.float(), fc.float()
+    return d, M, F, s, (q + dd).float(), C[..., 2].float(), nr.float(), fc.float(), Pp
 
 
 def norm_(x, o, sg):
@@ -274,9 +289,9 @@ def flow_one(a):
     return out, float(np.median(n0[o > 0])), float(np.median(np.hypot(*out[:, y0:y1, x0:x1])[o > 0]) / pm)
 
 
-def realign(S, FL, mean, seen, c):
+def realign(S, FL, mean, seen, Sh):
     """Draw the common skin in every frame, in that frame's light, and measure what shift would bring the photo onto it."""
-    d, M, F, s, q, z, nr, fc = S
+    d, M, F, s, q, z, nr, fc, Pp = S
     keep = M.use[M.faces].all(1)
     fcs, uvf = M.faces.int()[keep].contiguous(), M.uvf[keep].contiguous()
     tx = torch.cat([mean, seen[None].float()])[None].permute(0, 2, 3, 1).contiguous()
@@ -287,14 +302,15 @@ def realign(S, FL, mean, seen, c):
         im, k = native(d.sub, str(d.names[s[i]]))
         r, _ = dr.rasterize(gl(), clip_of(q[i], z[i]), fcs, (RES, RES))
         uv, _ = dr.interpolate(M.uv[None].contiguous(), r, uvf)
-        n, _ = dr.interpolate(torch.cat([nr[i], fc[i][:, None]], 1)[None].contiguous(), r, fcs)
+        n, _ = dr.interpolate(fc[i][None, :, None].contiguous(), r, fcs)
         t = dr.texture(tx, uv.contiguous(), filter_mode="linear")[0]
-        ref = (t[..., :3] + Pixels.shading_basis(torch.nn.functional.normalize(n[0, ..., :3], dim=-1)) @ c[i]).mean(2)
+        sh = dr.texture(Sh[i].cuda().float()[None].permute(0, 2, 3, 1).contiguous(), uv.contiguous(), filter_mode="linear")[0]
+        ref = (t[..., :3] + sh).mean(2)
         g = G0 if FL is None else G0 + FL[i].cuda().float().permute(1, 2, 0)[None] * 2 / 512
         ph = torch.nn.functional.grid_sample(im, g, align_corners=False)[0].mean(0)
         mk = torch.nn.functional.grid_sample(torch.tensor(cv2.erode(d.mask[s[i]].astype(np.uint8),
             np.ones((3, 3))), device="cuda").float()[None, None], g, align_corners=False)[0, 0] > .9
-        o = (r[0, ..., 3] > 0) & (t[..., 3] > .9) & mk & (n[0, ..., 3] > .25)
+        o = (r[0, ..., 3] > 0) & (t[..., 3] > .9) & mk & (n[0, ..., 0] > .25)
         pm = float(F.lf[i].exp()) * RES / 512 / float(F.t[i, 2]) / 1e3
         return ref.cpu().numpy(), ph.cpu().numpy(), o.cpu().numpy(), pm
     out, st = [], []

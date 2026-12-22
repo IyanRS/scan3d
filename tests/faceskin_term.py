@@ -1,4 +1,4 @@
-"""Checks the lined-up skin map (scan3d/face/skin.py): a made-up skin is photographed on made-up heads, in different light and with
+"""Checks the lined-up skin map (scan3d/face/skin.py): a made-up skin is photographed on made-up heads, in different light, with shadows, and with
 every picture bent by a pixel or two, and the map is baked back with and without lining the pictures up.
 
     python tests/faceskin_term.py
@@ -14,7 +14,8 @@ import torch
 from face_made_up import EPS, MP, T32, T64, Model, check, done, gl, heads, write_picture
 from scan3d.face.common import enc
 from scan3d.face.skin import bake, blur, clip_of, flow_one, realign
-from scan3d.facefit import Pixels, normals
+from scan3d.face.shade import Blockers, sphere
+from scan3d.facefit import normals
 
 rng = np.random.default_rng(4)
 torch.manual_seed(4)
@@ -49,7 +50,10 @@ coarse = blur(torch.randn(3, T, T, device="cuda"), 60.)
 skin = np.log(.25) + fine / fine.std() * .10 + coarse / coarse.std() * .12
 keep = M.use[M.faces].all(1)
 fcs, uvf = M.faces.int()[keep].contiguous(), M.uvf[keep].contiguous()
-light = T32(rng.normal(0, .12, (n, 16, 1)) * np.r_[1, np.full(3, 1.), np.full(12, .25)][None, :, None]).expand(-1, -1, 3)
+D = sphere()
+light = torch.zeros(n, len(D), 3, device="cuda") + .02                    # dim light from everywhere, and two lamps per picture
+for i in range(n):
+    light[i, torch.tensor(rng.choice(torch.nonzero(D[:, 2] > .2)[:, 0].cpu().numpy(), 2, replace=False))] += T32(rng.uniform(.3, .8, (2, 1)))
 with tempfile.TemporaryDirectory() as folder:
     (Path(folder) / "head" / "crops").mkdir(parents=True)
     mask = np.zeros((n, 512, 512), bool)
@@ -59,7 +63,10 @@ with tempfile.TemporaryDirectory() as folder:
         uv, _ = dr.interpolate(M.uv[None].contiguous(), r, uvf)
         nn, _ = dr.interpolate(nr[i][None].contiguous(), r, fcs)
         t = dr.texture(skin[None].permute(0, 2, 3, 1).contiguous(), uv.contiguous(), filter_mode="linear")[0]
-        x = ((t + Pixels.shading_basis(torch.nn.functional.normalize(nn[0], dim=-1)) @ light[i]).exp() - EPS).clamp(0, 1) * (r[0, ..., 3:] > 0)
+        at, _ = dr.interpolate(P[i].float()[None].contiguous(), r, fcs)
+        on = r[0, ..., 3] > 0
+        t[on] += Blockers(P[i].float(), fcs, D).shade(at[0][on], torch.nn.functional.normalize(nn[0][on], dim=-1), light[i])
+        x = (t.exp() - EPS).clamp(0, 1) * on[..., None]
         a = rng.uniform(0, 6, 4)
         g = grid(S_)
         b = torch.stack([torch.sin(g[0, ..., 1] * 4 + a[0]) + .5 * torch.cos(g[0, ..., 0] * 7 + a[1]), torch.cos(g[0, ..., 0] * 5 + a[2]) + .5 * torch.sin(g[0, ..., 1] * 6 + a[3])], 2) * 1.6
@@ -68,7 +75,7 @@ with tempfile.TemporaryDirectory() as folder:
         mask[i] = (x.amax(2) > .02).cpu().numpy()[::K, ::K]
     d = SimpleNamespace(sub=Path(folder), names=E["names"], mask=mask)
     F = SimpleNamespace(N=n, lf=torch.log(T64(E["f"])), t=T64(E["t"]))
-    S = (d, M, F, np.arange(n), q, z, nr, fc)
+    S = (d, M, F, np.arange(n), q, z, nr, fc, P)
 
     def like(m, seen):
         """Likeness of the fine detail, after moving the map by the smooth shift between the two: the pictures only settle where the

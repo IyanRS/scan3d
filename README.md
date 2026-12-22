@@ -132,11 +132,11 @@ The code lives in `scan3d/`: `observe.py` (perception), `identity.py`, `body_mod
 
 Work in progress, not yet part of `update`:
 - **Head**: `facefit.py` solves one head shape from many views, with `silhouette.py` (outlines) and `eyes.py` (eyelids) as evidence. `head.py`, `dense.py` and `head_shape.py` are earlier approaches to the same problem.
-- **Face**: `face/` finishes a solved head: eyelids and gaze per shot, lips opened as seen, the person's own teeth (width, gaps, turn and shape of each), a skin map made from pictures lined up on the skin, and the colours of eyes and mouth. `python -m scan3d face NAME FIT` runs it; `face/stages.py` lists the steps and files. The keypoint, segmentation and normal maps it starts from still come from scripts that are not in the repository yet.
+- **Face**: `face/` finishes a solved head: eyelids and gaze per shot, lips opened as seen, the person's own teeth (width, gaps, turn and shape of each), a skin map made from pictures lined up on the skin, with light taken out that the head itself can block (`face/shade.py`), and the colours of eyes and mouth. `python -m scan3d face NAME FIT` runs it; `face/stages.py` lists the steps and files. The keypoint, segmentation and normal maps it starts from still come from scripts that are not in the repository yet.
 - **Body under the clothes**: `underbody.py`, with `bake.py` and `skinfill.py` for its skin and `glb.py` to write it as glTF.
 - `degrade.py` spoils clean pictures in known ways (light, lens, blur, noise, compression) to test the above against a known truth.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model; `lids`, `gaze`, `lips`, `teeth`, `faceskin` and `facepaint` need the FLAME file and nvdiffrast).
+See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model; `lids`, `gaze`, `lips`, `teeth`, `shade`, `faceskin` and `facepaint` need the FLAME file and nvdiffrast).
 
 ## Test without SMPL-X or videos
 
