@@ -15,3 +15,6 @@ smplx==0.1.28
 trimesh==5.2.5
 gsplat==1.5.3
 lpips==0.1.4
+transformers==5.27.1
+onnxruntime-gpu==1.32.0
+# only for the head fit (scan3d/facefit.py), non-commercial licence, installed separately: github.com/NVlabs/nvdiffrast 0.4.0

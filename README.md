@@ -17,7 +17,7 @@ The output body has no clothes and no hair, ready for clothing in Blender, Marve
 
 ## Setup (once)
 
-The `.venv` is already created with CUDA PyTorch. On a fresh machine:
+Create the environment with CUDA PyTorch:
 
 ```powershell
 python -m venv .venv
@@ -25,7 +25,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-If drive C is short on space, set `$env:TMP` to a folder on D before installing.
+If the system drive is short on space, set `$env:TMP` to a folder on another drive before installing.
 
 1. **Download the detector and segmenter weights** (about 70 MB, from Google's MediaPipe storage and OpenCV's model zoo):
    ```powershell
@@ -66,6 +66,14 @@ Training also uses a perceptual loss, [LPIPS](https://github.com/richzhang/Perce
 ```powershell
 .\.venv\Scripts\python.exe -m scan3d register alex   # Sapiens maps, cameras, per-frame body pose
 .\.venv\Scripts\python.exe -m scan3d avatar alex     # about 25 min; writes subjects\alex\avatar\turntable.jpg and heldout.jpg
+```
+
+To try a change without a full run, train short test runs side by side. Each keeps its own folder (`avatar\runs\<tag>\`) and a `summary.json` of held-out scores. `--set` changes any constant at the top of `scan3d\avatar.py` for that run only. Compare runs at the same step count: a short run scores lower than a full one, but a change that helps there usually helps in a full run too. A run repeated with another `SEED` shows how much scores move by chance.
+
+```powershell
+.\.venv\Scripts\python.exe -m scan3d avatar alex --steps 5000 --quick --tag base --set HAND_SURFACE=0
+.\.venv\Scripts\python.exe -m scan3d avatar alex --steps 5000 --quick --tag hands
+.\.venv\Scripts\python.exe -m scan3d compare alex base hands   # scores side by side; avatar\runs\compare_*.jpg
 ```
 
 You can also run the steps one at a time: `add`, `fit`, `hair [--describe]`, `export`. Add `--help` to any command for its options.
@@ -122,6 +130,13 @@ hair  ─► measurements from hair masks (+ optional Claude description) ─►
 
 The code lives in `scan3d/`: `observe.py` (perception), `identity.py`, `body_model.py` (a minimal SMPL-X), `body_fit.py`, `hair.py`, `export.py`, and `blender/import_scan.py`.
 
+Work in progress, not yet part of `update`:
+- **Head**: `facefit.py` solves one head shape from many views, with `silhouette.py` (outlines) and `eyes.py` (eyelids) as evidence. `head.py`, `dense.py` and `head_shape.py` are earlier approaches to the same problem.
+- **Body under the clothes**: `underbody.py`, with `bake.py` and `skinfill.py` for its skin and `glb.py` to write it as glTF.
+- `degrade.py` spoils clean pictures in known ways (light, lens, blur, noise, compression) to test the above against a known truth.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model).
+
 ## Test without SMPL-X or videos
 
 ```powershell
@@ -140,9 +155,13 @@ This builds a stand-in capsule body and renders synthetic observations of it (wi
 
 - Not included in this repository: third-party code (`third_party/`), model weights (`models/`), the SMPL-X body model and any footage or data of a person (`subjects/`). Get each from its source under its own licence:
   - SMPL-X (smpl-x.is.tue.mpg.de) is for non-commercial research use only.
+  - FLAME (flame.is.tue.mpg.de), used by the head fit, is for non-commercial research use only.
   - Multi-HMR (github.com/naver/multi-hmr, into `third_party/multi-hmr`) is under NAVER's non-commercial licence.
   - DINOv2 code (github.com/facebookresearch/dinov2, into `third_party/dinov2`) is Apache-2.0.
   - Sapiens 2 weights are under Meta's Sapiens licence, which forbids deepfakes and identification/re-identification uses.
+  - DAViD's surface-normal model (github.com/microsoft/DAViD), used by the head step, is MIT.
+- nvdiffrast (github.com/NVlabs/nvdiffrast), needed by the head fit and installed separately, is under NVIDIA's source code licence: non-commercial use only.
 - Ultralytics YOLO is AGPL-3.0.
+- `blender/import_scan.py` runs inside Blender and uses its Python API (`bpy`), which is GPL.
 - MediaPipe and OpenCV models are Apache-2.0.
 - Building someone's 3D likeness and recognising them across videos is biometric processing. Use it on yourself or people who agreed to it.
