@@ -15,6 +15,7 @@
   avatar NAME [--eval-only]  train the Gaussian avatar (experimental, needs gsplat)
   compare NAME TAG...        test runs of the avatar (avatar --tag) side by side
   mesh NAME [--voxel M]      the avatar as a coloured mesh (mesh.ply, clothes and hair included)
+  face NAME FIT              eyelids, gaze, lips, teeth and skin for a solved head shape (experimental)
 """
 from __future__ import annotations
 
@@ -245,6 +246,12 @@ def cmd_mesh(a):
     run_mesh(subject_dir(a.name), voxel=a.voxel)
 
 
+def cmd_face(a):
+    from .face.stages import run
+    edges = [float(x) for x in a.lower_edges.split(",")] if a.lower_edges else None
+    run(subject_dir(a.name), a.fit, a.first, a.last, a.tag, edges)
+
+
 def cmd_hair(a):
     from .hair import run_hair
     run_hair(subject_dir(a.name), describe=a.describe)
@@ -352,6 +359,15 @@ def main(argv=None):
     s.add_argument("name")
     s.add_argument("--voxel", type=float, default=0.003, help="detail size in metres (default 0.003)")
     s.set_defaults(fn=cmd_mesh)
+    from .face.stages import ORDER
+    s = sub.add_parser("face", help="eyelids, gaze, lips, teeth and skin for a solved head shape (see face/stages.py)")
+    s.add_argument("name"); s.add_argument("fit", help="name of the head shape, without .npz")
+    s.add_argument("--from", dest="first", choices=ORDER, default=ORDER[0], help="first stage to run")
+    s.add_argument("--to", dest="last", choices=ORDER, default=ORDER[-1], help="last stage to run")
+    s.add_argument("--tag", default="", help="ending for the name of the skin map")
+    s.add_argument("--lower-edges", help="seven edges of the lower front teeth in mm from the middle, read off a photo "
+                                         "(comma separated; use --lower-edges=-20,...)")
+    s.set_defaults(fn=cmd_face)
     s = sub.add_parser("fit"); s.add_argument("name"); fit_args(s); s.set_defaults(fn=cmd_fit)
     s = sub.add_parser("hair"); s.add_argument("name")
     s.add_argument("--describe", action="store_true",
