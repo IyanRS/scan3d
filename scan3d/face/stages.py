@@ -1,8 +1,15 @@
-"""The order in which the face is finished, starting from a solved head shape (head/rdf/held/<fit>.npz, see facefit.py).
+"""The face from the videos on, stage by stage. Works on any subject whose videos went through `add` and `sapiens`.
 
-    python -m scan3d face SUBJECT FIT [--from STAGE] [--to STAGE] [--lower-edges a,b,c,d,e,f,g]
+    python -m scan3d face SUBJECT [FIT] [--from STAGE] [--to STAGE] [--lower-edges a,b,c,d,e,f,g]
+
+FIT names the head's solve (head/rdf/held/<fit>.npz), "face" if not given.
 
 stage    needs                                  writes (in head/rdf/held)
+crops    the videos, sapiens                    held.txt, head/crops        sharp close-ups
+network  crops                                  stills.npz, preds.npz       where the head's points land
+marks    stills                                 crop_kp.npz                 lid and iris landmarks
+masks    stills                                 crop_skin, crop_soft        bare skin, outlines, mouth labels
+fit      all of the above                       <fit>.npz                   the head's shape
 poses    <fit>.npz, network output per crop     eyestate_{fit,held}.npz     every shot's posed head
 lids     eyestate, crop_kp                      eyelids_{fit,held}.npz      lids moved to the landmarks
 gaze     eyelids                                eyecal, eyegaze_{fit,held}  iris size, where the eyes look
@@ -10,7 +17,7 @@ lips     eyestate, crop_soft                    eyestate, mouthlabels_*     mout
 mouth    eyestate                               mouthfit.npz                average teeth in place
 teeth    mouthfit                               teethfit.npz                his or her own teeth
 skin     all of the above                       skin_<fit><tag>.npz         skin map
-colours  skin, eyegaze, teethfit                eyecolour, mouthcolour      colours of eyes and mouth
+colours  skin, eyegaze, teethfit                eyecolour, mouthcolour      look of eyes, lids and mouth; lids and gaze refined
 score                                                                       comparison with unseen photos
 
 "fit" shots are used to build, "held" shots only to judge.
@@ -18,10 +25,15 @@ score                                                                       comp
 import importlib
 import time
 
-ORDER = ("poses", "lids", "gaze", "lips", "mouth", "teeth", "skin", "colours", "score")
+from .common import WORK
+
+ORDER = ("crops", "network", "marks", "masks", "fit", "poses", "lids", "gaze", "lips", "mouth", "teeth", "skin", "colours", "score")
 
 
-def run(sub, fit, first="poses", last="score", tag="", lower_edges=None):
+def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
+    """first: where to start; if not given, at the beginning, or after the solve if that is there."""
+    if first is None:
+        first = "poses" if sub.joinpath(*WORK, f"{fit}.npz").exists() else "crops"
     at = lambda m: importlib.import_module(f".{m}", __package__)
 
     def lids():
@@ -41,6 +53,8 @@ def run(sub, fit, first="poses", last="score", tag="", lower_edges=None):
         lips=lambda: at("lips").fit_lips(sub), mouth=lambda: at("mouth_place").place_mouth(sub),
         teeth=lambda: at("teeth_fit").fit_teeth(sub, lower_edges), skin=lambda: at("skin").bake_skin(sub, fit, tag),
         colours=colours, score=score)
+    given = at("inputs").STAGES
+    do.update({k: (lambda f=f: f(sub)) for k, f in given.items()}, fit=lambda: given["fit"](sub, fit))
     for name in ORDER[ORDER.index(first):ORDER.index(last) + 1]:
         t0 = time.time()
         print(f"== {name}", flush=True)

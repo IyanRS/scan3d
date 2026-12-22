@@ -10,6 +10,7 @@ from . import mouth_parts as mp
 from .common import F0, MP, State, T32, T64, gl, lin
 from .lips import inner_lip, labels, throat, throat_faces
 
+FEW = 3                                              # shots with teeth needed to say anything about them
 N_, MM = 128, 62.0                                   # size of the mouth pictures, pixels and mm
 TINT = (1.0, .42, .40, .30)                          # brightness of tooth, gum, tongue, palate
 FALL = 24.0                                          # mm behind the lips over which the light falls off
@@ -73,6 +74,9 @@ class Shots:
             self.ids, I_, K_, Q_ = old["ids"], old["I"], old["K"], old["Q"]
             self.A = [(x[:2], x[2:4], x[4:6], x[6]) for x in old["A"]]
         self.ids = np.array(self.ids)
+        if not len(self.ids):                        # no mouth is ever open: nothing more to prepare
+            self.ids = self.ids.astype(int)
+            return
         self.im = np.array(I_)
         self.mask = T32(np.array(K_))
         self.q = np.array(Q_)
@@ -266,10 +270,15 @@ def place_mouth(sub):
     of the upper row."""
     tr, te = Shots(sub, "fit"), Shots(sub, "held")
     dev = np.zeros((28, 4))
+    if len(tr.ids) < FEW:
+        print(f"teeth show in only {len(tr.ids)} shots: an average mouth instead")
+        still = {"turn_" + x.st.tag: np.zeros((x.st.N, 3)) for x in (tr, te)}
+        np.savez(tr.st.H / "mouthfit.npz", p=mp.START, dev=dev, p1=mp.START, **still)
+        return
     step = np.r_[[.01, .3, .3, .3, .01, 1.5, 1, .3, .3, .01, 1.5, 1], np.tile([.3, .3, 3, 3], 28)]
     loose = np.r_[mp.LOOSE, np.tile([1.0, 1.0, 10, 6], 28)]
-    say = lambda t, p: print(f"  {t:16s} likeness to the photo: fitted {np.median(corr(tr, mp.build(p, dev))[0]):.3f}, unseen "
-        f"{np.median(corr(te, mp.build(p, dev))[0]):.3f}", flush=True)
+    near = lambda x, p: f"{np.median(corr(x, mp.build(p, dev))[0]):.3f}" if len(x.ids) else "none"
+    say = lambda t, p: print(f"  {t:16s} likeness to the photo: fitted {near(tr, p)}, unseen {near(te, p)}", flush=True)
     x0 = np.r_[mp.START, dev.ravel()]
     p = mp.START.copy()
     say("average mouth", p)
@@ -292,11 +301,13 @@ def place_mouth(sub):
     jaws(tr, p, dev)
     p, dev, _ = solve(tr, p, dev, free, loose, step, 1.0, 8, x0, name="with each shot's jaw")
     jaws(tr, p, dev)
-    jaws(te, p, dev)
+    if len(te.ids):
+        jaws(te, p, dev)
     say("in place", p)
     turn = {}
     for x in (tr, te):
         v = np.zeros((x.st.N, 3))
-        v[x.ids] = np.c_[x.add, x.dy, x.pt]
+        if len(x.ids):
+            v[x.ids] = np.c_[x.add, x.dy, x.pt]
         turn["turn_" + x.st.tag] = v
     np.savez(tr.st.H / "mouthfit.npz", p=p, dev=dev, p1=p, **turn)

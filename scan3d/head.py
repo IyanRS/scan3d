@@ -64,6 +64,12 @@ def sharpness(bgr, c, ext):
 
 
 # ------------------------------------------------------------------ frames
+def told_apart(stems):
+    """What to add to the first 20 letters of each video's name where several start alike; nothing where they differ."""
+    stems = sorted(stems)
+    return {a: f"_{i}" if sum(b[:20] == a[:20] for b in stems) > 1 else "" for i, a in enumerate(stems)}
+
+
 def pick_frames(subject: Path, log=print):
     """The sharpest frame near every sampled close-up, cut out at full resolution: head/frames.npz + crops."""
     out = head_dir(subject)
@@ -81,6 +87,9 @@ def pick_frames(subject: Path, log=print):
             if fb is not None and fb[1] >= FACE_MIN:
                 cands.append(dict(stem=f.stem, video=video, f0=int(fr), c=fb[0], ext=fb[1]))
     log(f"head frames: {len(cands)} sampled frames have a face of {FACE_MIN} px or more")
+    tell = told_apart({c["stem"] for c in cands})
+    for c in cands:
+        c["tell"] = tell[c["stem"]]
     rows, t0 = [], time.time()
     for video in sorted({c["video"] for c in cands}):
         mine = sorted((c for c in cands if c["video"] == video), key=lambda c: c["f0"])
@@ -133,7 +142,7 @@ def _best_of_window(c, buf, out):
     side = CROP * c["ext"]
     x0, y0 = int(max(0, round(c["c"][0] - side / 2))), int(max(0, round(c["c"][1] - side / 2 + 0.1 * side)))
     x1, y1 = int(min(bgr.shape[1], x0 + round(side))), int(min(bgr.shape[0], y0 + round(side)))
-    name = f"{c['stem'][:20].replace(' ', '_')}_{best:06d}.png"
+    name = f"{c['stem'][:20].replace(' ', '_')}{c['tell']}_{best:06d}.png"
     cv2.imwrite(str(out / "crops" / name), bgr[y0:y1, x0:x1])
     return dict(stem=c["stem"], video=c["video"], f0=f0, frame=best, cx=c["c"][0], cy=c["c"][1], ext=c["ext"],
                 x0=x0, y0=y0, w=x1 - x0, h=y1 - y0, size_w=bgr.shape[1], size_h=bgr.shape[0],

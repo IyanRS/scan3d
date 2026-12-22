@@ -360,9 +360,9 @@ def main(argv=None):
     s.add_argument("--voxel", type=float, default=0.003, help="detail size in metres (default 0.003)")
     s.set_defaults(fn=cmd_mesh)
     from .face.stages import ORDER
-    s = sub.add_parser("face", help="eyelids, gaze, lips, teeth and skin for a solved head shape (see face/stages.py)")
-    s.add_argument("name"); s.add_argument("fit", help="name of the head shape, without .npz")
-    s.add_argument("--from", dest="first", choices=ORDER, default=ORDER[0], help="first stage to run")
+    s = sub.add_parser("face", help="the head and face from the videos: shape, eyes, lips, teeth and skin (see face/stages.py)")
+    s.add_argument("name"); s.add_argument("fit", nargs="?", default="face", help="name of the head's solve, without .npz (default: face)")
+    s.add_argument("--from", dest="first", choices=ORDER, help="first stage to run (default: the first, or the one after the solve if that is there)")
     s.add_argument("--to", dest="last", choices=ORDER, default=ORDER[-1], help="last stage to run")
     s.add_argument("--tag", default="", help="ending for the name of the skin map")
     s.add_argument("--lower-edges", help="seven edges of the lower front teeth in mm from the middle, read off a photo "

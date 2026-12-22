@@ -56,7 +56,7 @@ class Crops:
         """The finished shape posed in the shots it never saw: only pose, lens and expression move."""
         X = np.load(self.H / f"{name}.npz")["neutral"].astype(float)
         s = np.flatnonzero(self.held)
-        F = self.fit(M, s, D=X - M.v.cpu().numpy(), W_shape=1e13).run(20)
+        F = self.fit(M, s, D=X - M.v.cpu().numpy(), W_shape=1e13).run(40)
         Pixels(M, self.pictures(s), masks=self.mask[s]).refine(F, F.uv.clone(), 3, log=lambda x: None)
         return F, s
 

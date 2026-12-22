@@ -140,17 +140,34 @@ def landmark_gaze(s, rig, P2):
     return g
 
 
-def clear(s, conf, eyes):
-    return np.array([conf[i] > .62 and max([1 / s.mm(e)[i] * s.native(i)[1] for j, e in enumerate("LR") if eyes[i, j]]
+FEW = 6                                              # shots with clear eyes that a person's own measures should rest on
+
+
+def clear(s, conf, eyes, sure=.62):
+    """Shots whose gaze was read with confidence, from an eye that is large enough."""
+    return np.array([conf[i] > sure and max([1 / s.mm(e)[i] * s.native(i)[1] for j, e in enumerate("LR") if eyes[i, j]]
         or [0]) > 1.4 for i in range(s.N)])
+
+
+def clearest(conf, eyes, least=.3):
+    """The few shots whose eyes were read best, where none are clear."""
+    k = np.flatnonzero(eyes.any(1) & (conf > least))
+    return np.sort(k[np.argsort(-conf[k])[:FEW]])
 
 
 def calibrate(s, rig, P2):
     """From the frames where the eyes show clearly: the size of this person's iris, and how to turn the network's iris points into
-    directions."""
-    g, conf, eyes = gaze(s, rig, P2, apart=np.radians(12))
+    directions. Where too few do, the clearest there are; with hardly any, what is usual."""
+    usual = np.radians(12)
+    g, conf, eyes = gaze(s, rig, P2, apart=usual)
     ok = np.flatnonzero(clear(s, conf, eyes))
+    if len(ok) < FEW:
+        ok = clearest(conf, eyes)
+        print(f"few clear eyes: using the {len(ok)} best")
     both = [i for i in ok if eyes[i].all()]
+    if len(ok) < 3 or not both:
+        print("too few eyes to measure this person's: average ones instead")
+        return 5.85, np.array([[1., 0.], [1., 0.]]), usual
     aps = np.radians(np.arange(-8, 33, 4.))
     Q = np.array([gaze(s, rig, P2, apart=a_, only=both)[2][both] for a_ in aps]).mean(1)
     j = int(Q.argmax())
@@ -196,7 +213,7 @@ def fit_gaze(sub):
             mm, W, apart = calibrate(s, rig, P2)
             np.savez(s.H / "eyecal.npz", mm=mm, W=W, apart=apart)
         m = np.nanmean(landmark_gaze(s, rig, P2), 1)
-        m = np.where(np.isnan(m), np.nanmedian(m, 0), m)
+        m = np.where(np.isnan(m), np.nanmedian(m, 0) if (~np.isnan(m)).any(0).all() else 0., m)
         prior = m * W[:, 0] + W[:, 1]
         g, conf, eyes = gaze(s, rig, P2, prior=prior, mm=mm, apart=apart)
         g[~eyes.any(1)] = prior[~eyes.any(1)]

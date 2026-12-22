@@ -9,7 +9,7 @@ import numpy as np
 
 from face_made_up import EPS, MP, Model, check, done, heads, save
 from scan3d.face import mouth_parts as mp
-from scan3d.face import paint
+from scan3d.face import eyelook, mouth_place, paint, teeth_fit
 from scan3d.face.common import cu
 
 rng = np.random.default_rng(5)
@@ -24,7 +24,10 @@ with tempfile.TemporaryDirectory() as d:
         np.savez(H / f"eyegaze_{tag}.npz", gaze=np.zeros((n, 2)), conf=np.ones(n), eyes=np.ones((n, 2), bool))
     np.savez(H / "eyecal.npz", mm=5.8, apart=0.)
     white, iris, dark = np.log(np.array([[.45, .4, .37], [.05, .03, .02], [.01, .01, .01]]) + EPS)
-    np.savez(H / "eyecolour.npz", edges=np.array([-.05, .4, .45, .95, 1.05, 2.4]), prof=np.array([dark, dark, iris, iris, white]))
+    look = eyelook.start()
+    for k in range(3):
+        look["rad"][:, k] = np.interp(eyelook.RAD, [.4, .45, .95, 1.05], [dark[k], iris[k], iris[k], white[k]])
+    np.savez(H / "eyecolour.npz", **look)
     np.savez(H / "skin_x.npz", log=np.full((64, 64, 3), np.log([.35, .22, .16]), np.float16))
     np.savez(H / "mouthfit.npz", turn_fit=np.zeros((n, 3)), turn_held=np.zeros((n, 3)))
     p0 = mp.START.copy()
@@ -70,6 +73,16 @@ with tempfile.TemporaryDirectory() as d:
         for k in e:
             if (kind == k).sum() > 50:
                 e[k].append(float(diff[kind == k].abs().median()))
+    # someone who never opens their mouth still gets one: average teeth in usual colours
+    for tag in ("fit", "held"):
+        np.savez(H / f"mouthlabels_{tag}.npz", lab=np.zeros((n, 512, 512), np.uint8), shut=np.ones(n, bool))
+    [(H / f"{f}.npz").unlink() for f in ("mouthfit", "teethfit", "mouthcolour")]
+    mouth_place.place_mouth(d)
+    teeth_fit.fit_teeth(d)
+    paint.learn_mouth(d, "x", "")
+    p = paint.Mouth(d, "held", "x", "")
+    shown = p.paint(1, p.mbox(1), 200, light[1])
+    check("a mouth never seen open can still be drawn open, light and dark parts, grey levels", float(np.ptp(shown)), 40, least=True)
 for k, t, lim in ((0, "teeth", .15), (2, "tongue", .3), (4, "the dark behind", .3)):
     if e[k]:
         check(f"colour of {t} learned back, log", np.median(e[k]), lim)

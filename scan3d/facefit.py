@@ -297,7 +297,7 @@ class Fit:
     def run(self, iters=30, tol=0.01):
         for it in range(iters):
             c, mv = self.step(1e-2 if it < 5 else 1e-4)
-            if it > 5 and mv < tol: break
+            if it > 5 and mv < tol and self.D is None: break          # mv is how far the shape moved: a fixed one never does
         self.info = dict(iters=it + 1, rms=c, moved_mm=mv)
         return self
 

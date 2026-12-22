@@ -107,6 +107,9 @@ def mouth_score(sub, fit, skin, tag="held", **k):
         d = d - np.median(d[m])
         R.append((number(s.names[i]), np.corrcoef(a[m], b[m])[0, 1], np.sqrt((d[m] ** 2).mean()), a[m].std(),
             b[m].std()))
+    if not R:
+        print("mouth: no unseen shot shows teeth")
+        return R
     R = np.array(R)
     print(f"mouth, {len(R)} shots: likeness {np.median(R[:, 1]):.3f}, typical miss {np.median(R[:, 2]):.3f} log, light-dark "
         f"spread {np.median(R[:, 3]):.2f} in the photo, {np.median(R[:, 4]):.2f} drawn")

@@ -220,15 +220,15 @@ def drawn_edges(p):
     return O
 
 
-def open_as_seen(p):
-    """Corrects the lid settings by what the drawing leaves open: thick lids cover more than their edge line. p a paint.Painter."""
+def corrected(p, c):
+    """Settings c changed until the drawing leaves the eyes open as far as the landmarks of p.s say: thick lids cover more than their
+    edge line."""
     s = p.s
-    f = s.H / f"eyelids_{s.tag}.npz"
-    z = dict(np.load(f))
-    c = {e: z[e].copy() for e in "LR"}
-    O = drawn_edges(p)
     say = lambda t: print(f"{s.tag} {t}: upper edge off by {np.nanmedian(np.abs([O[e][:, 0] for e in 'LR'])):.2f} mm, lower "
         f"{np.nanmedian(np.abs([O[e][:, 1] for e in 'LR'])):.2f}")
+    c = {e: c[e].copy() for e in "LR"}
+    p.set_lids(c)
+    O = drawn_edges(p)
     say("lids as fitted")
     for _ in range(2):
         for e in "LR":
@@ -240,5 +240,18 @@ def open_as_seen(p):
         p.set_lids(c)
         O = drawn_edges(p)
     say("corrected")
-    z.update(L=c["L"], R=c["R"])
+    return c
+
+
+def open_as_seen(p):
+    """Writes the corrected lids to eyelids_<tag>.npz. p a paint.Painter."""
+    f = p.s.H / f"eyelids_{p.s.tag}.npz"
+    z = dict(np.load(f))
+    z.update(corrected(p, {e: z[e] for e in "LR"}))
     np.savez(f, **z)
+
+
+def own_bend(H):
+    """This person's usual lid bends as solve takes them."""
+    z = np.load(H / "eyelids_fit.npz")["own"]
+    return {(e, q): z[2 * j + q] for j, e in enumerate("LR") for q in (0, 1)}

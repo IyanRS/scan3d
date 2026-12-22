@@ -187,9 +187,9 @@ class State:
 
 
 def lids_of(s):
-    """Each shot's lid settings, see lids.py."""
+    """Each shot's lid settings, see lids.py: as lined up with the photos (eyelook.py) once that is done, before that from landmarks."""
     z = np.load(s.H / f"eyelids_{s.tag}.npz")
-    return {e: z[e] for e in "LR"}
+    return {e: z[e + "2" if e + "2" in z else e] for e in "LR"}
 
 
 def number(name):

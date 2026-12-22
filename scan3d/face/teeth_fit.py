@@ -88,6 +88,9 @@ class Views:
             r = [x for x in ex.map(one, range(st.N)) if x]
         self.st = st
         self.ids = np.array([x[0] for x in r])
+        if not r:
+            self.ids = np.zeros(0, int)
+            return
         self.fr = [num[i] for i in self.ids]
         A = T32(np.array([x[1] for x in r]))
         self.c, self.a, self.n, self.k = A[:, :2], A[:, 2:4], A[:, 4:6], A[:, 6]
@@ -408,6 +411,7 @@ def lower(v, P, D, G, X, S, y, say=print, lum=None):
     return fit(v, P, D, G, X, S, [(20, 2.5, False), (50, 1.6, True), (110, .8, True)], lum=lum, log=say)
 
 
+FEW = 3                                              # shots with teeth needed to say anything about them
 SH = [.35, .3]
 POSE = [(50, 5., False), (40, 2.5, False)]
 ONLY = POSE + [(40, 1.4, False), (30, .8, False)]
@@ -448,6 +452,12 @@ def fit_teeth(sub, lower_edges=None, out="teethfit.npz"):
     p1 = np.load(v.st.H / "mouthfit.npz")["p1"]
     none = (np.zeros((28, 11)), np.zeros(2))
     print(f"{len(v.ids)} shots, {len(te.ids)} unseen")
+    empty = dict(x_held=np.zeros((0, 12)), gx_held=np.zeros((0, 12)), ids_held=te.ids)
+    if len(v.ids) < FEW:
+        print("teeth show too seldom: average ones instead")
+        np.savez(v.st.H / out, p=p1, d=none[0], g=none[1], sh=SH, x_fit=np.zeros((1, 12)), ids_fit=np.zeros(0, int), p1=p1,
+            **{**empty, "ids_held": np.zeros(0, int)})
+        return
     p, d, g, x, sh = many(v, p1)[:5]
     every, upper = slice(None), torch.zeros((28, 11), dtype=torch.bool, device="cuda")
     upper[:14] = True
@@ -465,6 +475,9 @@ def fit_teeth(sub, lower_edges=None, out="teethfit.npz"):
     kd[[3, 4, 5, 8, 9, 10], 0] = False
     kd[[3, 4, 5, 8, 9, 10], 6] = False
     p, d, g, x, sh = fit(v, p, d, g, x, sh, [(30, 1.4, True), (60, .8, True)], hold=(kp, kd, slice(0, 2)), dark=.6, slack=SX_LOW)[:5]
+    if not len(te.ids):
+        np.savez(v.st.H / out, p=p, d=d, g=g, sh=sh, x_fit=x, ids_fit=v.ids, p1=p1, **empty)
+        return
     x0 = te.x0.cpu().numpy()
     last = [(25, 1.4, False), (25, .8, False)]
     xh = fit(te, p, d, g, pose_shots(te, p, d, g, sh, [x0]), sh, last, False, slack=SX_LOW)[3]

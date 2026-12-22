@@ -1,0 +1,372 @@
+"""How eyes look, measured in places that move with the lids: colour from the pupil out to the white, how it darkens under each lid
+and towards the corners, and what the skin of the lids shows (lash line, fold) at each distance from its edge, open and closed.
+Both eyes share one look, mirrored."""
+import cv2
+import numpy as np
+import torch
+from scipy.ndimage import distance_transform_edt
+
+from .common import BALL, CURVE, EPS, cu, lin
+
+RAD = np.array([0, .3, .45, .6, .8, .92, 1.02, 1.1, 1.3, 2.6])           # 1 = edge of the iris
+UNDER = np.array([0, .4, .8, 1.3, 2, 3, 4.5, 7])                          # mm below the upper lid
+OVER = np.array([0, .4, .8, 1.5, 3])                                      # mm above the lower lid
+ALONG = np.array([-1, -.8, -.55, -.25, 0, .25, .55, .8, 1])               # inner to outer corner
+AWAY = np.array([1.1, 1.8, 2.6, 3.6, 4.8, 6.2, 8, 10.5])               # mm of skin from the edge of the lid; the rim is like its edge
+OPEN = np.array([.5, 4., 10.])                                            # mm between the lids
+DARK = .012                                       # colour of a closed eye's lash line
+RIM = 1.5                                         # mm: skin nearer the edge than this takes its bare colour from beyond it
+REACH = 9.                                                                # mm of lid skin that is drawn this way
+
+
+def lid_edges(rig, e):
+    """The edges of both lids of eye e as dense chains of points on the head at rest (2,M,3), corners shared."""
+    X, (up, lo) = rig.X, CURVE[e]
+    a, b = (X[up[0]] + X[lo[0]]) / 2, (X[up[-1]] + X[lo[-1]]) / 2
+    out = []
+    for c in (up, lo):
+        q = np.vstack([a, X[list(c)], b])
+        t = np.r_[0, np.linalg.norm(np.diff(q, axis=0), axis=1).cumsum()]
+        out.append(np.stack([np.interp(np.linspace(0, t[-1], 160), t, q[:, k]) for k in range(3)], 1))
+    return np.stack(out)
+
+
+def bare(lid):
+    """Which skin (as places gives it) is far enough from the edge to show plain skin; at the corners it takes more."""
+    return lid[2] > RIM + 1.5 * np.clip((np.abs(lid[3]) - .7) / .2, 0, 1)
+
+
+def places(p, i, e, box, N, on, ey):
+    """Of the pixels near one eye: which show the eyeball (flat indices, rad, under, over, along, open) and which its lids' own skin
+    (flat indices, lid 0 upper 1 lower, away, along, open, how much it counts)."""
+    s, g = p.s, p.rig.e[e]
+    r = g["r0"] * 1e3
+    q = p.C2[i, slice(*BALL[e])].mean(0)
+    q = s.f[i] * q[:2] / q[2] + s.pp[i]
+    gx = (np.arange(N) + .5) / N * box[2] - .5
+    near = np.hypot(*np.meshgrid(gx + box[0] - q[0], gx + box[1] - q[1])) * s.mm(e)[i] < 24
+    out = 1 if e == "L" else -1                      # which way along the lids is away from the nose
+    side = np.sign(g["B"][0, 0]) * out
+    mid, hw = sum(g["span"]) / 2, (g["span"][1] - g["span"][0]) / 2
+    an, nn, du, dl = p.eye_maps(i, e, box, N)
+    k = np.flatnonzero(near & ey & (an < 2))
+    x = (nn.reshape(-1, 3)[k] @ g["B"][0]) * g["r0"]
+    du, dl = du.ravel()[k], dl.ravel()[k]
+    eye = (k, an.ravel()[k] / np.arcsin(p.iris / 13), du, dl, side * (x - mid) / hw, du + dl)
+    k = np.flatnonzero(near & on & ~ey)
+    if not len(k):
+        return eye, None
+    # skin: how far from the edge of its lid, on the head at rest, so that it moves with the lid
+    at = p.points(i, box, N, s.X).reshape(-1, 3)[torch.tensor(k, device="cuda")]
+    d = torch.stack([torch.cdist(at, cu(q)).min(1)[0] for q in lid_edges(p.rig, e)], 1).cpu().numpy() * 1e3
+    b = (at.cpu().numpy() - s.X[slice(*BALL[e])].mean(0)) @ g["B"].T
+    x, h = b[:, 0], np.arctan2(b[:, 1], b[:, 2])
+    lid = (d[:, 0] > d[:, 1]).astype(int)
+    away = np.minimum(d[:, 0], d[:, 1])
+    rim = np.where(lid == 0, h < p.rig.line(e, "U", x), h > p.rig.line(e, "L", x)) & (away < 2.5) \
+        & (np.linalg.norm(b, axis=1) < g["rl"][lid] + 3e-4)
+    rim |= np.linalg.norm(b, axis=1) < g["rl"].min()                     # the pink inside the corners, and the back of the lids
+    away = np.where(rim, -away, away)
+    U, L = (v[0] for v in p.rig.lines(e, p.lids[e][i:i + 1], x))
+    ramp = lambda v: np.clip(v, 0, 1)
+    w = ramp((REACH - away) / 4) * ramp((1.35 - np.abs(x - mid) / hw) / .35) * (b[:, 2] > 0)
+    j = w > 0
+    return eye, (k[j], lid[j], away[j], (side * (x - mid) / hw)[j], ((U - L) * r)[j], w[j], x[j], np.where(lid == 0, U, L)[j])
+
+
+def at_knots(x, k):
+    """Which stretch of the knots k each x falls in and how far along it; constant outside."""
+    x = x.clamp(float(k[0]), float(k[-1]))
+    j = (torch.searchsorted(k, x.detach().contiguous(), right=True) - 1).clamp(0, len(k) - 2)
+    return j, (x - k[j]) / (k[j + 1] - k[j])
+
+
+def read1(tab, x, k):
+    j, t = at_knots(x, k)
+    t = t[..., None]
+    return tab[j] * (1 - t) + tab[j + 1] * t
+
+
+def read3(tab, a, b, c):
+    """tab (AWAY, ALONG, OPEN, 3) at the places a, b, c."""
+    out = 0
+    P = [at_knots(x, cu(k)) for x, k in ((a, AWAY), (b, ALONG), (c, OPEN))]
+    for u in (0, 1):
+        for v in (0, 1):
+            for w in (0, 1):
+                f = 1
+                for (_, t), o in zip(P, (u, v, w)):
+                    f = f * (t if o else 1 - t)
+                out = out + f[..., None] * tab[P[0][0] + u, P[1][0] + v, P[2][0] + w]
+    return out
+
+
+def dark_of(d, under, over, along):
+    z = d.new_zeros(1)
+    n, m = len(UNDER) - 1, len(OVER) - 1
+    r = d[n + m:]
+    f = lambda t, x, k: read1(t[:, None], x, cu(k))[..., 0]
+    return f(torch.cat([d[:n], z]), under, UNDER) + f(torch.cat([d[n:n + m], z]), over, OVER) \
+        + f(torch.cat([r[:4], z, r[4:]]), along, ALONG)
+
+
+class Patches:
+    """Photos of open eyes seen square on, with where every pixel's ray meets the eyeball and the ball the lids move on."""
+    HALF, RES = (17., 13.), .4
+
+    def __init__(self, p, use, c0):
+        s = self.s = p.s
+        self.p, self.use = p, use
+        W, Hh = (int(2 * h / self.RES) for h in self.HALF)
+        keys = "I w n base lit xu hu xl hl fade part".split()
+        D = {k: [] for k in keys}
+        self.shot = sorted({i for i, _ in use})
+        for i, e in use:
+            im, k = s.native(i)
+            g = p.rig.e[e]
+            c = p.C2[i, slice(*BALL[e])].mean(0)
+            q = s.f[i] * c[:2] / c[2] + s.pp[i]
+            sd = 2 * self.HALF[0] / s.mm(e)[i]
+            box = (q[0] - sd / 2, q[1] - sd / 2, sd)
+            cut = slice((W - Hh) // 2, (W - Hh) // 2 + Hh)
+            sc = sd * k / W
+            A = np.float32([[sc, 0, (box[0] + .5) * k + sc / 2 - .5], [0, sc, (box[1] + .5) * k + sc / 2 - .5]])
+            x = im.astype(np.float32)
+            x = cv2.GaussianBlur(x, (0, 0), .4 * sc) if sc > 1 else x
+            x = cv2.warpAffine(x, A, (W, W), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+            t, nr, on, ey = p.layers(i, box, W)
+            lit = torch.zeros_like(t)
+            sun = p.sun(i, im)
+            lit[on] = sun[0].shade(p.points(i, box, W)[on], nr[on], sun[1])
+            lit[ey] = p.on_eyes(i, lit[ey], sun)
+            eye, lid = places(p, i, e, box, W, on.cpu().numpy(), ey.cpu().numpy())
+            w = np.zeros(W * W)
+            w[eye[0]] = 1
+            w[lid[0]] = np.minimum(lid[5] * 2, 1)
+            far = np.ones((2, W * W), bool)
+            far[0, eye[0]] = False
+            far[1, lid[0][bare(lid)]] = False
+            maps = []
+            for f, v in zip(far, (lit, t + lit)):    # light on the eye and bare lid skin, carried on under the other
+                ix = distance_transform_edt(f.reshape(W, W), return_distances=False, return_indices=True)
+                maps.append(cv2.GaussianBlur(v.cpu().numpy()[ix[0], ix[1]], (0, 0), 2))
+            xx, yy = np.meshgrid((np.arange(W) + .5) / W * sd - .5 + box[0], (np.arange(W) + .5) / W * sd - .5 + box[1])
+            ray = np.stack([(xx - s.pp[i, 0]) / s.f[i], (yy - s.pp[i, 1]) / s.f[i], np.ones_like(xx)], 2)
+            ray /= np.linalg.norm(ray, axis=2, keepdims=True)
+            bq = ray @ c
+
+            def ball(r):
+                d = bq ** 2 - c @ c + r * r
+                return (ray * (bq - np.sqrt(np.maximum(d, 0)))[..., None] - c) @ s.R[i], d > 0
+            n, _ = ball(g["r0"])
+            up, h1 = ball(g["rl"][0])
+            lo, h2 = ball(g["rl"][1])
+            turn = lambda v: (v @ g["B"][0], np.arctan2(v @ g["B"][1], v @ g["B"][2]))
+            m = cv2.warpAffine(cv2.erode(p.mask[i].astype(np.uint8), np.ones((3, 3))), np.float32([[sd / W, 0, box[0] + .5 * sd / W],
+                [0, sd / W, box[1] + .5 * sd / W]]), (W, W), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+            w = w.reshape(W, W) * h1 * h2
+            isl = np.zeros(W * W, bool)
+            isl[lid[0]] = True
+            w[isl.reshape(W, W) & ~m & (cv2.dilate((~far[0]).reshape(W, W).astype(np.uint8), np.ones((9, 9))) == 0)] = 0
+            v = dict(I=np.log(lin(x[..., ::-1].clip(0, 255) / 255) + EPS), w=w, n=n / g["r0"], base=maps[1], lit=maps[0])
+            v["xu"], v["hu"] = turn(up)
+            v["xl"], v["hl"] = turn(lo)
+            # skin is where the surface is, not on the ball the lid edges run over
+            # (height of its lid's edge as drawn, plus its distance from it)
+            for a, new in (("xu", lid[6]), ("hu", lid[7] + lid[2] / 1e3 / g["rl"][0]), ("xl", lid[6]),
+                    ("hl", lid[7] - lid[2] / 1e3 / g["rl"][1])):
+                v[a].reshape(-1)[lid[0]] = new
+            v["part"] = np.full((W, W), -1.)
+            v["part"].reshape(-1)[lid[0]] = lid[1]
+            v["fade"] = np.ones((W, W))
+            v["fade"].reshape(-1)[lid[0]] = lid[5]
+            for a in keys:
+                D[a].append(v[a][cut])
+        self.I = cu(np.stack(D["I"]))
+        k = np.stack(D["w"]) > 0
+        self.pix = torch.tensor(np.stack(np.nonzero(k)), device="cuda")
+        for a in keys[1:]:
+            setattr(self, a, cu(np.stack(D[a])[k]))
+        # small or oblique eyes say less
+        self.sure = cu([min(s.native(i)[1] / s.mm(e)[i] * self.RES, 1) ** 2 * s.face(e)[i] ** 2 for i, e in use])
+        self.sharp = self.contrast()
+        # the lids' own lines and how the settings bend them, at points across the lid, to be read by interpolation
+        self.K, self.line, self.B, self.span, self.side, self.r, self.up, self.ax0 = [], [], [], [], [], [], [], []
+        for i, e in use:
+            g = p.rig.e[e]
+            k = np.linspace(g["span"][0] - .003, g["span"][1] + .003, 48)
+            self.K.append(k)
+            self.line.append([p.rig.line(e, a, k) for a in "UL"])
+            self.B.append([p.rig.basis(e, a, k) for a in (0, 1)])
+            self.span.append(g["span"])
+            self.side.append(np.sign(g["B"][0, 0]) * (1 if e == "L" else -1))
+            self.r.append([g["r0"], *g["rl"]])
+            self.up.append(g["B"])
+            self.ax0.append(p.apart / 2 if e == "L" else -p.apart / 2)
+        for a in "K line B span side r up ax0".split():
+            setattr(self, a, cu(np.array(getattr(self, a))))
+        self.c0 = cu(np.array([c0[e][i] for i, e in use]))
+        self.g0 = cu(p.gaze[self.shot])
+        self.of = torch.tensor([self.shot.index(i) for i, _ in use], device="cuda")
+
+    def contrast(self):
+        """How far apart each photo keeps the light and the dark of an open eye, 0..1: blur mixes iris, white and skin, and such an
+        eye must not say what colour they are."""
+        o, y, x = self.pix
+        v = self.I[o, y, x].mean(1)
+        c = []
+        for k in range(len(self.use)):
+            q = v[(o == k) & (self.part < 0)]
+            c.append(float(q.quantile(.9) - q.quantile(.1)) if len(q) > 60 else np.nan)
+        c = np.array(c)
+        top = np.nanquantile(c, .9) if np.isfinite(c).any() else 1.
+        return cu(np.nan_to_num(np.clip(c / top, 0, 1), nan=1.))          # hardly open: nothing to tell
+
+    def lines(self, c):
+        """Both lid edges of every eye as curves (n,2,K), nearly closed counting as closed, as lids.Rig.lines has it."""
+        y = self.line + torch.einsum("npkb,npb->npk", self.B, c)
+        u, l = y.unbind(1)
+        m = (u - l).clamp(max=0) / 2
+        u, l = u - m, l + m
+        o = (u - l)[:, 21:27].mean(1, keepdim=True) * 13.3
+        k = ((o - 2.3) / 1.7).clamp(0, 1)
+        over = (1 - k) * .5 / 13.3
+        g = u - l
+        low = l + g * .3 * (1 - k)
+        return torch.stack([low + g * k + over * .35, low - over * .65], 1)
+
+    def edge(self, y, x):
+        """Height of the curves y (n,K) at x, one value per pixel."""
+        o = self.pix[0]
+        u = ((x - self.K[o, 0]) / (self.K[o, 1] - self.K[o, 0])).clamp(0, self.K.shape[1] - 1.001)
+        j = u.floor().long()
+        f = u - j
+        return y[o, j] * (1 - f) + y[o, j + 1] * f
+
+    def seen(self, shift):
+        """The photos' log colours, each photo moved by shift (n,2) mm."""
+        o, y, x = self.pix
+        h, w = self.I.shape[1:3]
+        x = (x + shift[o, 0] / self.RES).clamp(0, w - 1.001)
+        y = (y + shift[o, 1] / self.RES).clamp(0, h - 1.001)
+        a, b = x.detach().floor().long(), y.detach().floor().long()
+        u, v = (x - a)[:, None], (y - b)[:, None]
+        row = lambda b: self.I[o, b, a] * (1 - u) + self.I[o, b, a + 1] * u
+        return row(b) * (1 - v) + row(b + 1) * v
+
+    def mean(self, v):
+        """Weighted mean of pixel values v over each eye."""
+        add = lambda v: torch.zeros(len(self.use), device="cuda").index_add(0, self.pix[0], v)
+        return add(self.w * v) / add(self.w)
+
+    def drawn(self, look, c, gz, off):
+        """Log colours of every pixel that counts."""
+        o = self.pix[0]
+        U, L = self.lines(c).unbind(1)
+        r0, ru, rl = (self.r[o] * 1e3).unbind(1)
+        g = gz[self.of]
+        yaw, pit = g[:, 0] + self.ax0, g[:, 1]
+        ax = torch.stack([yaw.sin() * pit.cos(), pit.sin(), yaw.cos() * pit.cos()], 1)
+        an = torch.acos((self.n * ax[o]).sum(1).clamp(-.9999, .9999))
+        b = torch.einsum("mi,mki->mk", self.n, self.up[o])
+        mid, hw, side = self.span.mean(1)[o], (self.span[:, 1] - self.span[:, 0])[o] / 2, self.side[o]
+        x0 = b[:, 0] * r0 / 1e3
+        h0 = torch.atan2(b[:, 1], b[:, 2])
+        eye = read1(look["rad"], an / np.arcsin(self.p.iris / 13), cu(RAD)) + self.lit \
+            + dark_of(look["dark"], (self.edge(U, x0) - h0) * r0, (h0 - self.edge(L, x0)) * r0, side * (x0 - mid) / hw)[:, None]
+        uu, lu = self.edge(U, self.xu), self.edge(L, self.xu)
+        du, dl = (uu - self.hu) * ru, (self.hl - self.edge(L, self.xl)) * rl
+        # skin knows only its own lid; the eyeball is bounded by both
+        dl, du = torch.where(self.part == 0, 20., dl), torch.where(self.part == 1, 20., du)
+        gap = ((uu - lu) * ru).detach()
+        A = read3(look["upper"], -du, side * (self.xu - mid) / hw, gap)
+        B = read3(look["lower"], -dl, side * (self.xl - mid) / hw, gap)
+        upper = torch.where(self.part < 0, torch.sigmoid((self.hu - (uu + lu) / 2) * ru / .3), (self.part == 0).float())[:, None]
+        lid = (self.base.exp() - EPS).clamp_min(1e-4) * ((upper * A + (1 - upper) * B) * self.fade[:, None]).exp()
+        a = (torch.sigmoid(du / .2) * torch.sigmoid(dl / .2))[:, None]
+        shut = ((1.6 - (U - L)[:, 21:27].mean(1)[o].detach() * ru) / .8).clamp(0, 1)[:, None]    # a slit this thin is only lashes
+        eye = eye * (1 - shut) + shut * np.log(DARK)
+        return torch.log((a * eye.exp() + (1 - a) * lid) * off[o, None].exp() + EPS)
+
+
+def paint(p, i, e, box, N, x, sh, on, ey, look):
+    """Puts eye e with its look on a drawing: x (N,N,3) linear colours without light on the eyeball, with light elsewhere, sh log light.
+    In place; gives the flat indices of the pixels that show the eyeball."""
+    eye, lid = places(p, i, e, box, N, on.cpu().numpy(), ey.cpu().numpy())
+    look = {k: cu(v) for k, v in look.items()}
+    X = x.reshape(-1, 3)
+    k, rad, under, over, along, opening = eye
+    if len(k):
+        rad, under, over, along, opening = (cu(v) for v in (rad, under, over, along, opening))
+        ix = torch.tensor(k, device="cuda")
+        v = read1(look["rad"], rad, cu(RAD)) + dark_of(look["dark"], under, over, along)[:, None] + sh.reshape(-1, 3)[ix]
+        shut = ((1.6 - opening[along.abs() < .3].median()) / .8).clamp(0, 1) if (along.abs() < .3).any() else 0.
+        X[ix] = (v * (1 - shut) + shut * np.log(DARK)).exp()
+    if lid is not None and len(lid[0]):
+        kk, part, away, along, opening, w = lid[:6]
+        # the thin rim of a lid takes light and colour from the lid beside it
+        far = bare(lid)
+        if far.any() and not far.all():
+            y, xx = np.divmod(kk, N)
+            y0, x0 = y.min(), xx.min()
+            m = np.ones((y.max() - y0 + 1, xx.max() - x0 + 1), bool)
+            m[y[far] - y0, xx[far] - x0] = False
+            at = distance_transform_edt(m, return_distances=False, return_indices=True)[:, y[~far] - y0, xx[~far] - x0]
+            X[torch.tensor(kk[~far], device="cuda")] = X[torch.tensor((at[0] + y0) * N + at[1] + x0, device="cuda")]
+        ix, a, b, c, w = torch.tensor(kk, device="cuda"), cu(away), cu(along), cu(opening), cu(w)
+        up = torch.tensor(part == 0, device="cuda")[:, None]
+        X[ix] *= (torch.where(up, read3(look["upper"], a, b, c), read3(look["lower"], a, b, c)) * w[:, None]).exp()
+    return k
+
+
+def start():
+    """A look to begin with where nothing is known: dark pupil and iris, light white, bare lids."""
+    shape = (len(AWAY), len(ALONG), len(OPEN), 3)
+    n = len(UNDER) + len(OVER) + len(ALONG) - 3
+    rad = np.log(np.interp(RAD, [.3, .5, .95, 1.05], [.01, .03, .03, .3]))[:, None].repeat(3, 1)
+    return dict(rad=rad, dark=np.zeros(n), upper=np.zeros(shape), lower=np.zeros(shape))
+
+
+def line_up(P, look, free=True, steps=250, eff=60., say=""):
+    """Turns each eye, shifts its lids and its photo until the patches P show the look best; free: the look is found along with it.
+    Gives the look, lid settings (n,2,4), gaze (shots,2), shifts of the photos (n,2) mm, misfit (n)."""
+    look = {k: cu(look[k]).clone().requires_grad_(free) for k in ("rad", "dark", "upper", "lower")}
+    c, gz = P.c0.clone().requires_grad_(), P.g0.clone().requires_grad_()
+    off, shift = torch.zeros(len(P.use), device="cuda", requires_grad=True), torch.zeros(len(P.use), 2, device="cuda", requires_grad=True)
+    RATE = (.015, .01, .03, .08) + ((.04,) if free else ())
+    opt = torch.optim.Adam([dict(params=q, lr=0) for q in [[c], [gz], [off], [shift]] + ([list(look.values())] if free else [])])
+    r = P.r[:, 1:, None] * 1e3
+    d2 = lambda t, a: t.diff(dim=a).diff(dim=a).pow(2).sum()
+    first = None
+    for it in range(steps):
+        for q, lr in zip(opt.param_groups, RATE):
+            q["lr"] = lr * min(1, 2 * (1 - it / steps))
+        data = P.mean(torch.log1p(((P.drawn(look, c, gz, off) - P.seen(shift)) / .3).pow(2)).mean(1))
+        # an eye that fits badly is doubted, but a sharp one has more to miss than a blurred one
+        bad = data.detach() / P.sharp.clamp_min(.3)
+        trust = P.sure * (P.sharp ** 4 if free else 1) / (1 + (bad / bad.median() / 1.5) ** 4)
+        # the landmarks are good to about half a millimetre, the first gaze to about 4 degrees, the head's place to about 1.5 mm
+        bend = torch.einsum("npkb,npb->npk", P.B, c - P.c0) * r
+        prior = (bend / .7).pow(2).mean(2).sum() * 2 + ((gz - P.g0) / .07).pow(2).sum() * 2 + (off / .3).pow(2).sum() \
+            + (shift / 1.5).pow(2).sum() * 2
+        reg = 0
+        if free:
+            # smooth, hardly tinted, hardly lighter than bare skin, alike where the lids meet; a black pupil, an even iris and white
+            reg = 0
+            for v in (look["upper"], look["lower"]):
+                reg = reg + .15 * (d2(v, 0) + d2(v, 1) + .5 * d2(v, 2) + .1 * v.pow(2).sum()
+                    + 60 * (v - v.mean(-1, keepdim=True)).pow(2).sum() + 4 * (v - .1).clamp_min(0).pow(2).sum())
+            rad = look["rad"]
+            reg = reg + 5 * (look["upper"] - look["lower"])[:, [0, -1]].pow(2).sum() + 2 * look["dark"].pow(2).sum() \
+                + (rad[:2] - np.log(.008)).pow(2).sum() + 5 * (rad[[0, 3, 7, 8]] - rad[[1, 4, 8, 9]]).pow(2).sum()
+        loss = eff * (trust * data).sum() + prior + reg
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        first = data.detach() if first is None else first
+    with torch.no_grad():
+        m = lambda v: float(v.median())
+        print(f"{say}{len(P.use)} eyes lined up: misfit {m(first):.3f} -> {m(data):.3f}; lids moved {float(bend.abs().mean()):.2f} mm, "
+            f"gaze {np.degrees(m((gz - P.g0).norm(dim=1))):.1f} degrees, photos {m(shift.norm(dim=1)):.2f} mm")
+    out = lambda v: v.detach().cpu().numpy().astype(float)
+    return {k: out(v) for k, v in look.items()}, out(c), out(gz), out(shift), out(data)
