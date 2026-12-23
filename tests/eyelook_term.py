@@ -23,8 +23,9 @@ look = eyelook.start()
 for k, v in enumerate(([.01, .06, .05, .4], [.009, .04, .03, .3], [.008, .02, .015, .25])):
     look["rad"][:, k] = np.log(np.interp(eyelook.RAD, [.33, .45, .92, 1.08], v))
 look["dark"][:7] = np.interp(eyelook.UNDER[:7], [0, 3], [-1., 0])
-look["upper"] += (-1.1 * np.exp(-(eyelook.AWAY - 1.1) / 1.2) - .35 * np.exp(-((eyelook.AWAY - 4.8) / 1.) ** 2))[:, None, None, None]
-look["lower"] += (-.5 * np.exp(-(eyelook.AWAY - 1.1) / 1.2))[:, None, None, None]
+near = np.maximum(eyelook.AWAY, 1.1)                       # nearer the edge than photos show, a lash line is as dark as it gets
+look["upper"] += (-1.1 * np.exp(-(near - 1.1) / 1.2) - .35 * np.exp(-((eyelook.AWAY - 4.8) / 1.) ** 2))[:, None, None, None]
+look["lower"] += (-.5 * np.exp(-(near - 1.1) / 1.2))[:, None, None, None]
 with tempfile.TemporaryDirectory() as d:
     H = save(d, "fit", E)
     np.savez(H / "eyelids_fit.npz", **lids)
@@ -42,7 +43,9 @@ with tempfile.TemporaryDirectory() as d:
     p = paint.Painter(d, "fit", "x", "")
     use = [(i, e) for i in range(n) for e in "LR" if s.face(e)[i] > .6]
     line = lambda c, e: np.stack(p.rig.lines(e, c, np.linspace(*p.rig.e[e]["span"], 9)[1:-1]), 1) * p.rig.e[e]["r0"] * 1e3
-    c0 = {e: lids[e] + rng.normal(0, 1, (n, 2, 4)) * SD * 1.8 for e in "LR"}
+    # landmarks that follow the lashes: about 1 mm above the upper edge and below the lower one, in every eye, on top of what is random
+    ALL = np.array([[-.1, .02, 0, 0], [-.1, 0, 0, 0]])
+    c0 = {e: lids[e] + ALL * np.array([1, m, 1, m]) + rng.normal(0, 1, (n, 2, 4)) * SD * 1.8 for e, m in (("L", 1), ("R", -1))}
     p.gaze = true + rng.normal(0, np.radians(3), true.shape)
     P = eyelook.Patches(p, use, c0)
     got, c, gz, shift, _ = eyelook.line_up(P, eyelook.start(), free=True)
@@ -82,6 +85,8 @@ check("colour of pupil, iris and white, log", np.median(rad[[0, 1, 4, 5, 8]]), .
 for t, k in (("iris", 4), ("white", 8)):
     check(f"{t} in spite of lamps and blur, log", np.abs(own[k] - look["rad"][k]).max(), .35)
 check("size of the iris, share off", abs(size * .92 - 1), .05)
+# a little too much is found, .3 to .5 mm of 1: the inside of a lid hides some of the eye too
+check("landmarks off alike in every eye, share not seen through", np.abs(got["edge"][:, 0] / -ALL[:, 0] - 1).max(), .6)
 mid = lambda t: t[:, 3:6, 1].mean((1, 2))
 check("lash line and fold on the upper lid, log", np.abs(mid(got["upper"]) - mid(look["upper"])).max(), .35)
 check("lower lid, log", np.abs(mid(got["lower"]) - mid(look["lower"])).max(), .35)

@@ -13,6 +13,8 @@ SD = np.array([.6, np.radians(6), np.radians(5), np.radians(5)])
 class Rig:
     """Lids of one head shape X (V,3)."""
     shut = True                                      # nearly closed counts as closed
+    near = 2.3                                       # mm: lids this close are closed, as landmarks have them
+    closed = 1.5                                     # mm: an eye drawn less open than this is taken for shut
 
     def __init__(self, X):
         self.X = X
@@ -71,12 +73,20 @@ class Rig:
             z = np.array([-.004, 0., .004])
             o = ((self.line(e, "U", z) + c[:, 0] @ self.basis(e, 0, z).T) - (self.line(e, "L", z) + c[:, 1]
                 @ self.basis(e, 1, z).T)).mean(1) * 13.3
-            k = np.interp(o, [2.3, 4.0], [0, 1])[:, None]
+            k = np.interp(o, [self.near, self.near + 1.7], [0, 1])[:, None]
             over = (1 - k) * .5 / 13.3
             g = u - l
             low = l + g * .3 * (1 - k)
             u, l = low + g * k + over * .35, low - over * .65
         return u, l
+
+    def allow(self, edge):
+        """Landmarks that run outside the edges one sees are that much farther apart on a closed eye too: edge (2,4), how far lid settings
+        differ from the landmarks' (see eyelook.line_up)."""
+        z = np.array([-.004, 0., .004])
+        d = [(self.basis(e, 0, z) @ edge[0] - self.basis(e, 1, z) @ edge[1]).mean() * 13.3 for e in "LR"]
+        self.near = float(np.clip(Rig.near + np.mean(d), .3, 4))
+        self.closed = Rig.closed * (self.near + .8) / (Rig.near + .8)       # the same landmarks are shut as before
 
     def move(self, P, c):
         """P (N,V,3) head-space points, c {eye: (N,2,4)}. The edges go exactly to their lines, whatever an expression did to them before."""

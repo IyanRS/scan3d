@@ -42,6 +42,12 @@ class Painter:
             z, g = np.load(s.H / "eyecal.npz"), np.load(s.H / f"eyegaze_{tag}.npz")
             self.iris, self.apart = float(z["mm"]), float(z["apart"])
             self.gaze, self.conf, self.eyes = g["gaze2" if "gaze2" in g else "gaze"], g["conf"], g["eyes"]
+        f = s.H / "eyecolour.npz"
+        self.look = dict(np.load(f)) if f.exists() else None
+        if self.look and "size" in self.look:
+            self.iris = self.iris * float(self.look.pop("size"))
+        if self.look and "edge" in self.look:
+            self.rig.allow(self.look["edge"])
         self.M = M = Model(MP)
         f = s.H / f"eyelids_{tag}.npz"
         z = np.load(f) if f.exists() else {}
@@ -54,10 +60,6 @@ class Painter:
         k = np.load(s.H / "crop_skin.npz")
         o = {str(n): i for i, n in enumerate(k["names"])}
         self.mask = k["skin"][[o[n] for n in s.names]]
-        f = s.H / "eyecolour.npz"
-        self.look = dict(np.load(f)) if f.exists() else None
-        if self.look and "size" in self.look:
-            self.iris = self.iris * float(self.look.pop("size"))
 
         f = s.H / f"lamps_{tag}.npz"
         self.lamps = dict(np.load(f)) if f.exists() else None
@@ -73,7 +75,7 @@ class Painter:
         """Moves the lids to settings c (None: as the head has them)."""
         self.lids = c
         gap = lambda e: (lambda u, l: (u - l)[:, 0] * 13.3)(*self.rig.lines(e, c[e], np.zeros(1)))
-        self.shut = None if c is None else np.stack([(gap(e) < 1.5) & self.seen[e] for e in "LR"], 1)
+        self.shut = None if c is None else np.stack([(gap(e) < self.rig.closed) & self.seen[e] for e in "LR"], 1)
         self.P2 = self.s.P if c is None else self.rig.move(self.s.P, c)
         self.C2 = self.s.cam(self.P2)
         self.nr = normals(torch.tensor(self.P2, device="cuda"), self.M.faces).float()
@@ -432,6 +434,7 @@ def learn_eyes(sub, fit, skin):
         p.iris = float(np.load(s.H / "eyecal.npz")["mm"]) * size
         first = np.load(s.H / f"eyegaze_{tag}.npz")
         p.gaze = first["gaze"].copy()
+        p.rig.allow(np.zeros((2, 4)))
         z = np.load(s.H / f"eyelids_{tag}.npz")
         p.set_lids({e: z[e] for e in "LR"})          # start from the landmarks however often this is run
         c, _, _ = lids.solve(s, p.rig, lids.own_bend(s.H))
