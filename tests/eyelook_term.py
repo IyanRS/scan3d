@@ -6,6 +6,7 @@ and gaze that are off by as much as landmarks are, and from no look at all, the 
 import tempfile
 
 import numpy as np
+import torch
 
 from face_made_up import MP, Model, check, done, heads, save
 from scan3d.face import eyelook, paint
@@ -45,6 +46,17 @@ with tempfile.TemporaryDirectory() as d:
     p.gaze = true + rng.normal(0, np.radians(3), true.shape)
     P = eyelook.Patches(p, use, c0)
     got, c, gz, shift, _ = eyelook.line_up(P, eyelook.start(), free=True)
+    # the eyeball's own colours, with lamps mirrored in every iris, every other photo blurred, and an iris first taken for too small
+    I = P.I.exp()
+    o, y, x = P.pix
+    lamp = (P.on_ball(cu(c), cu(gz))[0] < .9) & (P.part < 0) & torch.tensor(rng.random(len(o)) < .15, device="cuda")
+    I[o[lamp], y[lamp], x[lamp]] = .9
+    for k in range(0, len(use), 2):
+        I[k] = cu(paint.cv2.GaussianBlur(I[k].cpu().numpy(), (0, 0), 3))
+    P.I = I.log()
+    P.sharp = P.contrast()
+    p.iris *= .92
+    own, size = eyelook.own_colours(P, c, gz, shift)
 # where they fall in the picture is what counts: a photo moved down by a bit and lids raised by as much is the same picture
 none = np.zeros((len(use), 2))
 one = lambda a, m, i, e: np.abs(line(a[None], e) - m[1] - line(lids[e][i:i + 1], e)).mean()
@@ -66,6 +78,10 @@ check("gaze off, degrees", g(gz, shift), 1.5)
 lum = lambda v: np.asarray(v).mean(-1)
 rad = np.abs(lum(got["rad"]) - lum(look["rad"]))
 check("colour of pupil, iris and white, log", np.median(rad[[0, 1, 4, 5, 8]]), .3)
+# (the light itself is only known to about 0.2 here, the same for all three)
+for t, k in (("iris", 4), ("white", 8)):
+    check(f"{t} in spite of lamps and blur, log", np.abs(own[k] - look["rad"][k]).max(), .35)
+check("size of the iris, share off", abs(size * .92 - 1), .05)
 mid = lambda t: t[:, 3:6, 1].mean((1, 2))
 check("lash line and fold on the upper lid, log", np.abs(mid(got["upper"]) - mid(look["upper"])).max(), .35)
 check("lower lid, log", np.abs(mid(got["lower"]) - mid(look["lower"])).max(), .35)

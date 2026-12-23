@@ -56,6 +56,8 @@ class Painter:
         self.mask = k["skin"][[o[n] for n in s.names]]
         f = s.H / "eyecolour.npz"
         self.look = dict(np.load(f)) if f.exists() else None
+        if self.look and "size" in self.look:
+            self.iris = self.iris * float(self.look.pop("size"))
 
     def set_lids(self, c):
         """Moves the lids to settings c (None: as the head has them)."""
@@ -427,10 +429,11 @@ class Mouth(Painter):
 def learn_eyes(sub, fit, skin):
     """eyecolour.npz: the look of eyes and lids (see eyelook.py) from the fitted shots, each lined up with it; then the eyes of the
     unseen shots lined up with that look. Lids and gaze go into eyelids_*.npz and eyegaze_*.npz beside the first ones."""
-    look = None
+    look, size = None, 1.
     for tag in ("fit", "held"):
         p = Painter(sub, tag, fit, skin)
         s = p.s
+        p.iris = float(np.load(s.H / "eyecal.npz")["mm"]) * size
         first = np.load(s.H / f"eyegaze_{tag}.npz")
         p.gaze = first["gaze"].copy()
         z = np.load(s.H / f"eyelids_{tag}.npz")
@@ -445,7 +448,12 @@ def learn_eyes(sub, fit, skin):
             look = look or eyelook.start()
             continue
         P = eyelook.Patches(p, use, c)
-        look, c2, g2, _, _ = eyelook.line_up(P, look or eyelook.start(), free=tag == "fit", say=f"{tag}: ")
+        look, c2, g2, shift, _ = eyelook.line_up(P, look or eyelook.start(), free=tag == "fit", say=f"{tag}: ")
+        own = eyelook.own_colours(P, c2, g2, shift) if tag == "fit" else None
+        if own:                                      # then shade and lids once more, around the right colours
+            size = own[1]
+            p.iris *= size
+            look, c2, g2, _, _ = eyelook.line_up(P, look, steps=150, say=f"{tag}, own colours: ", known=own[0])
         for a, (i, e) in enumerate(use):
             c[e][i] = c2[a]
         p.gaze[P.shot] = g2
@@ -456,7 +464,7 @@ def learn_eyes(sub, fit, skin):
             np.savez(s.H / f, **{**z, **v})
     v = np.exp(look["rad"])
     print("colours, linear RGB: pupil", v[0].round(3), "iris", v[4].round(3), "white", v[8].round(3))
-    np.savez(s.H / "eyecolour.npz", **look)
+    np.savez(s.H / "eyecolour.npz", **look, size=size)
 
 
 def aim(p, c):

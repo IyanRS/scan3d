@@ -16,6 +16,7 @@ AWAY = np.array([1.1, 1.8, 2.6, 3.6, 4.8, 6.2, 8, 10.5])               # mm of s
 OPEN = np.array([.5, 4., 10.])                                            # mm between the lids
 DARK = .012                                       # colour of a closed eye's lash line
 RIM = 1.5                                         # mm: skin nearer the edge than this takes its bare colour from beyond it
+WIDE = 1.2                                        # log: the misfit that still pulls fully when lining up starts
 REACH = 9.                                                                # mm of lid skin that is drawn this way
 
 
@@ -259,6 +260,19 @@ class Patches:
         add = lambda v: torch.zeros(len(self.use), device="cuda").index_add(0, self.pix[0], v)
         return add(self.w * v) / add(self.w)
 
+    def on_ball(self, c, gz):
+        """Every pixel's place on the eyeball: angle from the middle of the iris (1 = its edge), mm to the upper and the lower lid."""
+        o = self.pix[0]
+        U, L = self.lines(c).unbind(1)
+        g = gz[self.of]
+        yaw, pit = g[:, 0] + self.ax0, g[:, 1]
+        ax = torch.stack([yaw.sin() * pit.cos(), pit.sin(), yaw.cos() * pit.cos()], 1)
+        b = torch.einsum("mi,mki->mk", self.n, self.up[o])
+        r0, h = self.r[o, 0] * 1e3, torch.atan2(b[:, 1], b[:, 2])
+        x = b[:, 0] * r0 / 1e3
+        return torch.acos((self.n * ax[o]).sum(1).clamp(-.9999, .9999)) / np.arcsin(self.p.iris / 13), \
+            (self.edge(U, x) - h) * r0, (h - self.edge(L, x)) * r0
+
     def drawn(self, look, c, gz, off):
         """Log colours of every pixel that counts."""
         o = self.pix[0]
@@ -327,21 +341,75 @@ def start():
     return dict(rad=rad, dark=np.zeros(n), upper=np.zeros(shape), lower=np.zeros(shape))
 
 
-def line_up(P, look, free=True, steps=250, eff=60., say=""):
-    """Turns each eye, shifts its lids and its photo until the patches P show the look best; free: the look is found along with it.
+def middle(v, w):
+    """Weighted median of the rows of v."""
+    v, w = np.asarray(v, float), np.asarray(w, float)
+    k = np.argsort(v, 0)
+    c = np.cumsum(w[k], 0) / w.sum()
+    return np.take_along_axis(np.take_along_axis(v, k, 0), (c < .5).sum(0)[None], 0)[0]
+
+
+def own_colours(P, c, gz, shift):
+    """Colours of pupil, iris and white and the size of the iris (1 = as set), read off eyes that are lined up: (rad, size), or None if too
+    few show enough. Lamps mirrored in the eye only ever add light, so the iris is what its darker part shows; shade and stray skin only
+    take light from the white, so that is its brighter part. Blurred eyes mix the two and hardly count."""
+    o, own = P.pix[0], (P.seen(cu(shift)).exp() - EPS).clamp_min(1e-3).log() - P.lit
+    rad, du, dl = P.on_ball(cu(c), cu(gz))
+    deep = torch.minimum(du, dl)
+    lum = own.mean(1)
+    part = lambda m, a, b: own[m][(lum[m] >= lum[m].quantile(a)) & (lum[m] <= lum[m].quantile(b))].median(0)[0].cpu().numpy()
+    R = []
+    for k in range(len(P.use)):
+        q = (o == k) & (P.part < 0)
+        w, r, d = q & (rad > 1.2) & (deep > .8), q & (rad > .5) & (rad < .85) & (deep > .8), q & (rad < .3) & (deep > .5)
+        if min(int(w.sum()), int(r.sum())) < 25:
+            continue
+        white, iris = part(w, .4, .95), part(r, 0, .5)
+        a, b = iris.mean(), white.mean()
+        if b - a < .5:
+            continue
+        # the edge: where dark turns to light, each pixel saying no more than one of the two
+        m = q & (rad > .6) & (rad < 1.5) & (deep > .5)
+        v = ((lum[m] - a) / (b - a)).clamp(0, 1)
+        at = torch.linspace(.8, 1.25, 46, device="cuda")
+        e = float(at[(torch.sigmoid((rad[m][:, None] - at) / .05) - v[:, None]).abs().mean(0).argmin()])
+        R.append([float(P.sharp[k]), float(P.sure[k]), e, *(part(d, 0, .5) if d.sum() > 8 else iris), *iris, *white])
+    if len(R) < 3:
+        return None
+    R = np.array(R)
+    # blur only ever lightens an iris: the sharpest say most. For the white sharp enough is enough, as the strongest contrast of all
+    # is a white with a lamp on it
+    size, pupil, iris = (middle(R[:, a:b], R[:, 0] ** 4 * R[:, 1]) for a, b in ((2, 3), (3, 6), (6, 9)))
+    white = middle(R[:, 9:], np.clip((R[:, 0] - .4) / .25, .02, 1) * R[:, 1])
+    pupil = np.minimum(pupil, iris)                 # in a dark eye the two are alike
+    t = lambda x, m, w: (1 / (1 + np.exp(-(x - m) / w)))[:, None]
+    rad = pupil + (iris - pupil) * t(RAD, .38, .03) + (white - iris) * t(RAD, 1., .035)
+    print(f"own colours from {len(R)} eyes; iris {float(size[0]):.2f} times the size first found")
+    return rad, float(size[0])
+
+
+def line_up(P, look, free=True, steps=250, eff=60., say="", known=None):
+    """Turns each eye, shifts its lids and its photo until the patches P show the look best; free: the look is found along with it, save
+    for the colours of the eyeball where they are given (known).
     Gives the look, lid settings (n,2,4), gaze (shots,2), shifts of the photos (n,2) mm, misfit (n)."""
-    look = {k: cu(look[k]).clone().requires_grad_(free) for k in ("rad", "dark", "upper", "lower")}
+    look = {k: cu(look[k]).clone().requires_grad_(free and (k != "rad" or known is None)) for k in ("rad", "dark", "upper", "lower")}
+    if known is not None:
+        look["rad"] = cu(known)
     c, gz = P.c0.clone().requires_grad_(), P.g0.clone().requires_grad_()
     off, shift = torch.zeros(len(P.use), device="cuda", requires_grad=True), torch.zeros(len(P.use), 2, device="cuda", requires_grad=True)
     RATE = (.015, .01, .03, .08) + ((.04,) if free else ())
-    opt = torch.optim.Adam([dict(params=q, lr=0) for q in [[c], [gz], [off], [shift]] + ([list(look.values())] if free else [])])
+    learned = [[v for v in look.values() if v.requires_grad]] if free else []
+    opt = torch.optim.Adam([dict(params=q, lr=0) for q in [[c], [gz], [off], [shift]] + learned])
     r = P.r[:, 1:, None] * 1e3
     d2 = lambda t, a: t.diff(dim=a).diff(dim=a).pow(2).sum()
     first = None
     for it in range(steps):
         for q, lr in zip(opt.param_groups, RATE):
             q["lr"] = lr * min(1, 2 * (1 - it / steps))
-        data = P.mean(torch.log1p(((P.drawn(look, c, gz, off) - P.seen(shift)) / .3).pow(2)).mean(1))
+        # with the colours known, white where the photo is dark is a lid out of place or shade: at first the pull grows with the
+        # difference, and while shade is learned it stays that way
+        soft = .3 if known is None and free else max(.8 if free else .3, WIDE * (1 - 1.6 * it / steps))
+        data = P.mean(torch.log1p(((P.drawn(look, c, gz, off) - P.seen(shift)) / soft).pow(2)).mean(1))
         # an eye that fits badly is doubted, but a sharp one has more to miss than a blurred one
         bad = data.detach() / P.sharp.clamp_min(.3)
         trust = P.sure * (P.sharp ** 4 if free else 1) / (1 + (bad / bad.median() / 1.5) ** 4)
