@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as d:
         to = np.array([rng.uniform(-.8, .8), rng.uniform(-.2, 1.), 1.])
         a = (D @ cu(to / np.linalg.norm(to))).clamp_min(0) ** 12
         x = (.25 / len(D) + a / a.sum())[:, None].repeat(1, 3) * 2.2
-        suns.append((paint.Blockers(cu(p.P2[i]), p.fc, D), x))
+        suns.append((paint.Blockers(cu(p.P2[i]), p.fc0, D), x))
         im = p.draw(i, (0, 0, 512), 1024, torch.zeros(16, 3, device="cuda"), ss=1, sun=suns[-1])
         im = np.clip(im + rng.normal(0, 3, im.shape), 0, 255).astype(np.uint8)
         paint.cv2.imwrite(str(s.sub / "head" / "crops" / s.names[i]), im)

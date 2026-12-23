@@ -8,7 +8,6 @@ import cv2
 import numpy as np
 
 from .common import BALL, lin
-from .gaze import axis
 
 IRIS, BULGE = 5.85, 7.8                              # mm: radius of a usual iris, and of the cornea in front of it
 WIDE, N = 16., 128                                   # mm and pixels: side of the square looked at
@@ -23,7 +22,7 @@ def cornea(p, i, e):
     """Centre and radius (m) of the cornea of eye e in shot i, in the camera: a ball that meets the eyeball along the iris edge."""
     r, ball = BULGE * p.iris / IRIS, p.rig.e[e]["r0"] * 1e3
     ahead = np.sqrt(ball ** 2 - p.iris ** 2) - np.sqrt(r ** 2 - p.iris ** 2)
-    a = axis(p.gaze[i, 0] + (p.apart / 2 if e == "L" else -p.apart / 2), p.gaze[i, 1])
+    a = p.looks(i, e)
     return p.C2[i, slice(*BALL[e])].mean(0) + p.s.R[i] @ a * ahead * 1e-3, r * 1e-3
 
 
@@ -60,7 +59,7 @@ def spots(p, i, e, im, k):
     """The lamps on the iris of eye e, brightest first: None if there is too little iris to tell, else a list of (crop pixel, area mm2,
     linear RGB it adds)."""
     s, mm = p.s, p.s.mm(e)[i]
-    a = axis(p.gaze[i, 0] + (p.apart / 2 if e == "L" else -p.apart / 2), p.gaze[i, 1])
+    a = p.looks(i, e)
     c = p.C2[i, slice(*BALL[e])].mean(0)
     x = c + s.R[i] @ a * p.rig.e[e]["r0"]
     q = s.f[i] * x[:2] / x[2] + s.pp[i]

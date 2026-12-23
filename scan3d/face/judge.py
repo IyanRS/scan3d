@@ -5,6 +5,7 @@ import nvdiffrast.torch as dr
 import torch
 
 from ..facefit import Model, Pixels, normals
+from . import fine
 from .common import EPS, MP, State, T32, gl, label_in, lids_of, lin, number, photo
 from .heads import Crops
 from .lids import Rig
@@ -23,8 +24,7 @@ def skin_score(sub, fit, tags):
     C2 = st.cam(P2)
     q2 = st.pix(C2)
     M = Model(MP)
-    keep = M.use[M.faces].all(1)
-    fcs, uvf = M.faces.int()[keep].contiguous(), M.uvf[keep].contiguous()
+    fcs, uvf, uv0 = fine.skin()
     nr = normals(torch.tensor(P2, device="cuda"), M.faces).float()
     row_ = {str(n): i for i, n in enumerate(d.names)}
     tx = {t: torch.tensor(np.load(d.H / f"skin_{fit}{t}.npz")["log"].astype(np.float32),
@@ -34,10 +34,10 @@ def skin_score(sub, fit, tags):
     near = torch.cdist(M.v, lipd).min(1).values.float()
     for i in range(st.N):
         im, k = native(st.sub, st.names[i])
-        z = T32(C2[i, :, 2])
-        r_, _ = dr.rasterize(gl(), clip_of(T32(q2[i]), z), fcs, (RES, RES))
-        a, _ = dr.interpolate(torch.cat([nr[i], near[:, None]], 1)[None].contiguous(), r_, fcs)
-        uv, _ = dr.interpolate(M.uv[None].contiguous(), r_, uvf)
+        v = fine.points(torch.cat([T32(q2[i]), T32(C2[i, :, 2:]), nr[i], near[:, None]], 1))
+        r_, _ = dr.rasterize(gl(), clip_of(v[:, :2], v[:, 2]), fcs, (RES, RES))
+        a, _ = dr.interpolate(v[None, :, 3:].contiguous(), r_, fcs)
+        uv, _ = dr.interpolate(uv0[None].contiguous(), r_, uvf)
         on = r_[0, ..., 3] > 0
         nn = torch.nn.functional.normalize(a[0, ..., :3], dim=-1)
         g = (torch.arange(RES, device="cuda") + .5) / RES * 2 - 1

@@ -24,6 +24,8 @@ colours  skin, eyegaze, teethfit                eyecolour, mouthcolour,     look
                                                 lamps_{fit,held}            lamps mirrored in the eyes
 hair     skin, eyestate, crop_soft              groom.npz                   hair, brows, moustache and beard as strands; skin
                                                                             map without them
+creases  skin, brows, eyestate, groom           creases.npz                 lines that come and go: across the forehead,
+                                                                            between the brows, beside the eyes
 score                                                                       comparison with unseen photos
 
 "fit" shots are used to build, "held" shots only to judge.
@@ -34,7 +36,7 @@ import time
 from .common import WORK
 
 ORDER = ("crops", "network", "marks", "masks", "fit", "poses", "lids", "gaze", "lips", "brows", "mouth", "teeth", "skin", "colours",
-    "hair", "score")
+    "hair", "creases", "score")
 
 
 def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
@@ -64,7 +66,8 @@ def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
     do = dict(poses=poses, lids=lids, gaze=lambda: at("gaze").fit_gaze(sub),
         lips=lambda: at("lips").fit_lips(sub), brows=lambda: at("brows").fit_brows(sub), mouth=lambda: at("mouth_place").place_mouth(sub),
         teeth=lambda: at("teeth_fit").fit_teeth(sub, lower_edges), skin=lambda: at("skin").bake_skin(sub, fit, tag),
-        colours=colours, hair=lambda: at("groom").make(sub, fit, tag), score=score)
+        colours=colours, hair=lambda: at("groom").make(sub, fit, tag),
+        creases=lambda: at("creases").make(sub, fit, tag), score=score)
     given = at("inputs").STAGES
     do.update({k: (lambda f=f: f(sub)) for k, f in given.items()}, fit=lambda: given["fit"](sub, fit))
     for name in ORDER[ORDER.index(first):ORDER.index(last) + 1]:

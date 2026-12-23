@@ -12,6 +12,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from ..facefit import normals
+from . import fine
 from .brows import places
 from .common import BALL, KP_BROW, cu, enc, gl, lin
 from .shade import smoother
@@ -40,14 +41,14 @@ class Spots:
     """Points even over faces (rows of p.fc) of painter p's resting head, which stay on the skin however it moves."""
 
     def __init__(self, p, rows, n=COUNT, seed=0):
-        X, rng = p.s.X, np.random.default_rng(seed)
+        X, rng = fine.points(p.s.X), np.random.default_rng(seed)
         F = p.fc.cpu().numpy()[rows]
         a = np.linalg.norm(np.cross(X[F[:, 1]] - X[F[:, 0]], X[F[:, 2]] - X[F[:, 0]]), axis=1) / 2
         k = rng.choice(len(F), n, p=a / a.sum())
         self.F, self.b, self.area = F[k], rng.dirichlet([1, 1, 1], n), a.sum() * 1e4 / n       # cm2 each
-        self.uv = (p.M.uv.cpu().numpy()[p.uvf.cpu().numpy()[rows][k]] * self.b[:, :, None]).sum(1)
+        self.uv = (p.uv.cpu().numpy()[p.uvf.cpu().numpy()[rows][k]] * self.b[:, :, None]).sum(1)
         self.Q = self.at(X)
-        self.n = unit(self.at(normals(torch.tensor(X, device="cuda")[None], p.M.faces)[0].cpu().numpy()))
+        self.n = unit(self.at(normals(torch.tensor(X, device="cuda")[None], p.fc.long())[0].cpu().numpy()))
         self.frames_rest = self.frames(X)
         self.link()
 
@@ -67,10 +68,12 @@ class Spots:
         return S
 
     def at(self, V):
-        return (V[self.F] * self.b[:, :, None]).sum(1)
+        """Where the points are, or what they have, V given for the points of the head model or the fine ones."""
+        return (fine.points(V)[self.F] * self.b[:, :, None]).sum(1)
 
     def frames(self, V):
         """Axes (n,3,3) of each point's piece of skin on head V."""
+        V = fine.points(V)
         a, b, c = (V[self.F[:, k]] for k in range(3))
         z = unit(np.cross(b - a, c - a))
         x = unit(b - a)
@@ -185,7 +188,7 @@ def ways(S, T, usual, inside, kind, trust):
 
 def head_hair(p):
     """The hair of painter p's person on spots over the resting head: dense 0..1, inside mm, high and long mm, way (root to tip)."""
-    S = Spots(p, np.flatnonzero((p.fc.cpu().numpy() < 3931).all(1)))
+    S = Spots(p, np.flatnonzero(~p.isey.cpu().numpy()))
     votes, T, off = look(p, S, HEAD)
     seen = votes[:, 1] > 1
     # unseen places are like the nearest seen one, but hair ends no lower than it is seen to
@@ -220,8 +223,8 @@ def face_hair(p, tex, lips=None):
     share of votes that they are lips."""
     X, F = p.s.X, p.fc.cpu().numpy()
     mid = (X[slice(*BALL["L"])].mean(0) + X[slice(*BALL["R"])].mean(0)) / 2
-    m = X[F].mean(1) - mid
-    S = Spots(p, np.flatnonzero((F < 3931).all(1) & (m[:, 2] > -.075) & (m[:, 1] < .05)))
+    m = fine.points(X)[F].mean(1) - mid
+    S = Spots(p, np.flatnonzero(~p.isey.cpu().numpy() & (m[:, 2] > -.075) & (m[:, 1] < .05)))
     q = (S.Q - mid) * 1e3
     x, y = np.abs(q[:, 0]), q[:, 1]
     lip = np.median((X[torch.cat(p.M.lips).cpu().numpy()] - mid)[:, 1]) * 1e3
@@ -279,11 +282,11 @@ def face_hair(p, tex, lips=None):
 def bare(p, tex, parts):
     """Skin map tex (T,T,3 log) with plain skin where hair of the parts [(S, g)] was painted on it."""
     T = len(tex)
-    v = p.M.uv * 2 - 1
+    v = p.uv * 2 - 1
     v = torch.cat([v, torch.zeros_like(v[:, :1]), torch.ones_like(v[:, :1])], 1)[None].contiguous()
     r, _ = dr.rasterize(gl(), v, p.uvf, (T, T))
     # the corners of the map have places of their own, so each face gets its corners written out
-    X = cu(p.s.X)[p.fc.long()].reshape(-1, 3)
+    X = fine.points(cu(p.s.X))[p.fc.long()].reshape(-1, 3)
     P, _ = dr.interpolate(X[None].contiguous(), r, torch.arange(len(X), device="cuda", dtype=torch.int32).reshape(-1, 3))
     on = (r[0, ..., 3] > 0) & ~p.isey[(r[0, ..., 3] - 1).long().clamp_min(0)]
     y, x = (a.cpu().numpy() for a in torch.nonzero(on, as_tuple=True))
@@ -404,7 +407,7 @@ class Hair:
 
     def posed(self, p, i):
         """Strand points (m,3) on the head of shot i, and the spots under them with their normals."""
-        V, n = cu(p.P2[i]), p.nr[i].float()
+        V, _, n = p.finer(i)
         P, Q, N = [], [], []
         for (S, *_), (F, b, j, o) in zip(self.parts, self.gpu):
             q = (V[F] * b).sum(1)
@@ -458,7 +461,7 @@ class Hair:
         true = self.width * 1e-3 * float(s.f[i]) / z[:, None] / box[2] * thin
         half = true.clamp_min(1. / N)                # at least a pixel wide
         u = torch.stack([u - d * half, u + d * half], 1).reshape(-1, 2)
-        H = cu(p.C2[i])
+        H = p.finer(i)[1]
         U, Z = torch.cat([to(H), u]), torch.cat([H[:, 2], z.repeat_interleave(2)])
         dz = (Z - Z.min()) / (Z.max() - Z.min()) * 1.6 - .8
         F = torch.cat([p.fc, self.F + len(H)]).contiguous()

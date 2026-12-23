@@ -6,6 +6,8 @@ import numpy as np
 from .common import BALL, CURVE, KP_LO, KP_UP, State
 
 
+MOST = 1.5                                           # mm that the drawing may move a lid to match its landmarks
+SLIT = 1.5                                           # mm: an eye open by no more than this is shut if the other one is
 # usual size of: share of closing, tilt, bend, twist
 SD = np.array([.6, np.radians(6), np.radians(5), np.radians(5)])
 
@@ -13,7 +15,8 @@ SD = np.array([.6, np.radians(6), np.radians(5), np.radians(5)])
 class Rig:
     """Lids of one head shape X (V,3)."""
     shut = True                                      # nearly closed counts as closed
-    near = 2.3                                       # mm: lids this close are closed, as landmarks have them
+    near = 2.                                        # mm: lids this close are closed, as landmarks have them
+    ajar = .8                                        # mm more than that: from here on they are as open as landmarks say
     closed = 1.5                                     # mm: an eye drawn less open than this is taken for shut
 
     def __init__(self, X):
@@ -68,12 +71,12 @@ class Rig:
         l = self.line(e, "L", x) + c[:, 1] @ self.basis(e, 1, x).T
         m = np.minimum(u - l, 0) / 2
         u, l = u - m, l + m
-        # points on a closed eye sit on both sides of the lash line, 1 to 2.3 mm apart: that is shut, not a slit
+        # points on a closed eye sit on both sides of the lash line, 1 to 2 mm apart: that is shut, not a slit
         if self.shut:
             z = np.array([-.004, 0., .004])
             o = ((self.line(e, "U", z) + c[:, 0] @ self.basis(e, 0, z).T) - (self.line(e, "L", z) + c[:, 1]
                 @ self.basis(e, 1, z).T)).mean(1) * 13.3
-            k = np.interp(o, [self.near, self.near + 1.7], [0, 1])[:, None]
+            k = np.interp(o, [self.near, self.near + self.ajar], [0, 1])[:, None]
             over = (1 - k) * .5 / 13.3
             g = u - l
             low = l + g * .3 * (1 - k)
@@ -240,6 +243,7 @@ def corrected(p, c):
     p.set_lids(c)
     O = drawn_edges(p)
     say("lids as fitted")
+    first = {e: c[e].copy() for e in "LR"}
     for _ in range(2):
         for e in "LR":
             g = (np.interp(0, *p.rig.e[e]["U"]) - np.interp(0, *p.rig.e[e]["L"])) * 13.3
@@ -247,9 +251,24 @@ def corrected(p, c):
             fc = np.clip(s.face(e)[k], .6, 1)
             c[e][k, 0, 0] += np.clip(O[e][k, 0], -2, 2) / fc / g * .9
             c[e][k, 1, 0] -= np.clip(O[e][k, 1], -2, 2) / fc / g * .9
+            # seen from far below or above a lid's own thickness hides much of the eye: no reason to tear it open
+            c[e][:, :, 0] = np.clip(c[e][:, :, 0], first[e][:, :, 0] - MOST / g, first[e][:, :, 0] + MOST / g)
         p.set_lids(c)
         O = drawn_edges(p)
     say("corrected")
+    return c
+
+
+def blinked(rig, c):
+    """Settings c with eyes shut that are a slit while the other one is shut: lids close together, and a lash line in a smear or with
+    something lying over it is easily read a millimetre or two too wide."""
+    z = np.array([-.004, 0., .004])
+    way = {e: [rig.basis(e, q, z).mean(0) for q in (0, 1)] for e in "LR"}
+    open_ = {e: ((rig.line(e, "U", z) - rig.line(e, "L", z)).mean() + c[e][:, 0] @ way[e][0] - c[e][:, 1] @ way[e][1]) * 13.3 for e in "LR"}
+    c = {e: c[e].copy() for e in "LR"}
+    for e, o in ("LR", "RL"):
+        k = (open_[o] <= rig.near) & (open_[e] > rig.near) & (open_[e] < rig.near + SLIT)
+        c[e][k, 0, 0] -= (open_[e][k] - rig.near + .3) / 13.3 / way[e][0][0]
     return c
 
 

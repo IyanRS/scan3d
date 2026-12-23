@@ -18,7 +18,9 @@ M = Model(MP)
 n = 15
 E = heads(M, rng.uniform(-22, 22, n), seed=8, scale=2000.)
 kind = np.arange(n) % 3                                       # 0 shut, 1 narrow, 2 wide
-WANT, TOLD = np.array([-.5, 4., 8.]), np.array([4., 1.5, 8.])            # mm between the lids: in truth, by the landmarks
+# mm between the lids: in truth, by the landmarks. Those of shut eyes were never seen more than 2.6 apart, with something lying over the eye;
+# whatever read 3 or more was open
+WANT, TOLD = np.array([-.5, 4., 8.]), np.array([2.6, 1.5, 8.])
 look = eyelook.start()
 for k, v in enumerate(([.01, .06, .05, .4], [.009, .04, .03, .3], [.008, .02, .015, .25])):
     look["rad"][:, k] = np.log(np.interp(eyelook.RAD, [.33, .45, .92, 1.08], v))

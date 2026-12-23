@@ -7,7 +7,7 @@ import torch
 from scipy.ndimage import distance_transform_edt
 
 from ..facefit import Model, Pixels, expm, normals
-from . import eyelook, fold, glint, lids
+from . import creases, eyelook, fine, fold, glint, lids
 from . import teeth_shape as ts
 from .common import (BALL, EPS, F0, KP_LO, KP_UP, MP, State, T64, cu, enc, gl, label_in, lids_of, lin, photo)
 from .gaze import axis, clear, clearest
@@ -38,10 +38,12 @@ class Painter:
         self.s = s = State(sub, tag)
         self.rig = Rig(s.X)
         self.iris, self.apart, self.gaze, self.conf, self.eyes = 5.85, 0., np.zeros((s.N, 2)), np.zeros(s.N), np.zeros((s.N, 2), bool)
+        self.turn = np.zeros((s.N, 2, 2))            # what each eye is turned beside that (shot, eye, yaw and pitch)
         if (s.H / f"eyegaze_{tag}.npz").exists():
             z, g = np.load(s.H / "eyecal.npz"), np.load(s.H / f"eyegaze_{tag}.npz")
             self.iris, self.apart = float(z["mm"]), float(z["apart"])
             self.gaze, self.conf, self.eyes = g["gaze2" if "gaze2" in g else "gaze"], g["conf"], g["eyes"]
+            self.turn = g["turn"] if "turn" in g else self.turn
         f = s.H / "eyecolour.npz"
         self.look = dict(np.load(f)) if f.exists() else None
         if self.look and "size" in self.look:
@@ -58,13 +60,22 @@ class Painter:
         self.tex = cu(np.load(s.H / f"skin_{fit}{skin}.npz")["log"] if fit else np.zeros((8, 8, 3)))[None].contiguous()
         eye = (M.faces >= 3931).all(1)
         keep = M.use[M.faces].all(1) | eye
-        self.fc, self.uvf, self.isey = M.faces[keep].int().contiguous(), M.uvf[keep].contiguous(), eye[keep]
+        self.fc0 = M.faces[keep].int().contiguous()  # the model's own faces, and the fine ones that are drawn (see fine.py)
+        (F, src, _, _), (uv, uvf) = fine.mesh(), fine.uvs()
+        self.fc, self.uv, self.uvf = cu(F).int().contiguous(), cu(uv), cu(uvf).int().contiguous()
+        self.isey, self._finer = eye[torch.tensor(src, device="cuda")], (None,)
         k = np.load(s.H / "crop_skin.npz")
         o = {str(n): i for i, n in enumerate(k["names"])}
         self.mask = k["skin"][[o[n] for n in s.names]]
 
+        self.creases = creases.load(s)
         f = s.H / f"lamps_{tag}.npz"
         self.lamps = dict(np.load(f)) if f.exists() else None
+
+    def looks(self, i, e):
+        """Which way eye e looks in shot i (head space)."""
+        t = self.gaze[i] + self.turn[i, "LR".index(e)]
+        return axis(t[0] + (self.apart / 2 if e == "L" else -self.apart / 2), t[1])
 
     def lamps_of(self, i, j):
         """The lamps mirrored in eye j of shot i: direction in the camera, area (mm2) and linear light of each."""
@@ -84,18 +95,27 @@ class Painter:
         self.C2 = self.s.cam(self.P2)
         self.nr = normals(torch.tensor(self.P2, device="cuda"), self.M.faces).float()
 
+    def finer(self, i):
+        """The fine points of shot i: in head space, in the camera, and their normals."""
+        if self._finer[0] is not self.P2 or self._finer[1] != i:
+            P = fine.points(cu(self.P2[i]))
+            # normals are the model's own, carried over: of the fine surface they would show every point that sits a tenth of a mm off
+            n = torch.nn.functional.normalize(fine.points(self.nr[i].contiguous()), dim=1)
+            self._finer = self.P2, i, P, P @ cu(self.s.R[i]).T + cu(self.s.t[i]), n
+        return self._finer[2:]
+
     def layers(self, i, box, size):
         """box (x0,y0,side) in crop pixels drawn at size px: skin colour, normals, which pixels are eye/skin."""
         s = self.s
-        C = cu(self.C2[i])
-        q = cu(s.f[i] * self.C2[i, :, :2] / self.C2[i, :, 2:] + s.pp[i])
+        _, C, nr = self.finer(i)
+        q = s.f[i] * C[:, :2] / C[:, 2:] + cu(s.pp[i])
         z = C[:, 2]
         u = (q + .5 - cu(box[:2])) / box[2] * 2 - 1
         z0, z1 = z.min(), z.max()
         cl = torch.stack([u[:, 0] * z, u[:, 1] * z, ((z - z0) / (z1 - z0) * 1.6 - .8) * z, z], 1)[None].contiguous()
         r, _ = dr.rasterize(gl(), cl, self.fc, (size, size))
-        n, _ = dr.interpolate(self.nr[i][None].contiguous(), r, self.fc)
-        uv, _ = dr.interpolate(self.M.uv[None].contiguous(), r, self.uvf)
+        n, _ = dr.interpolate(nr[None].contiguous(), r, self.fc)
+        uv, _ = dr.interpolate(self.uv[None].contiguous(), r, self.uvf)
         on = r[0, ..., 3] > 0
         ey = torch.zeros_like(on)
         ey[on] = self.isey[(r[0, ..., 3][on] - 1).long()]
@@ -104,12 +124,12 @@ class Painter:
 
     def points(self, i, box, size, V=None):
         """Where on the head (head space, m) each pixel of a drawing is."""
-        C = self.C2[i]
-        q = cu(self.s.f[i] * C[:, :2] / C[:, 2:] + self.s.pp[i])
-        z = cu(C[:, 2])
+        P, C, _ = self.finer(i)
+        q = self.s.f[i] * C[:, :2] / C[:, 2:] + cu(self.s.pp[i])
+        z = C[:, 2]
         u = (q + .5 - cu(box[:2])) / box[2] * 2 - 1
         r, _ = dr.rasterize(gl(), clip(u, z)[None], self.fc, (size, size))
-        return dr.interpolate(cu(self.P2[i] if V is None else V)[None].contiguous(), r, self.fc)[0][0]
+        return dr.interpolate((P if V is None else fine.points(cu(V)))[None].contiguous(), r, self.fc)[0][0]
 
     def sun(self, i, im=None):
         """The light of shot i that the head can block: what blocks it, and the strength of each direction (see shade.py)."""
@@ -120,7 +140,7 @@ class Painter:
         m = cv2.erode(cv2.resize(self.mask[i].astype(np.uint8), (n_, n_), interpolation=cv2.INTER_NEAREST), np.ones((3, 3)))
         ok = on & ~ey & torch.tensor(m > 0, device="cuda") & ((n @ cu(self.s.R[i][2])).abs() > .3)
         D = sphere()
-        b = Blockers(cu(self.P2[i]), self.fc, D)
+        b = Blockers(cu(self.P2[i]), self.fc0, D)
         T = b.reach(self.points(i, (0, 0, 512), n_)[ok], n[ok])
         return b, solve(T[None], (ph - t)[ok][None].float(), torch.ones(1, len(T), device="cuda"), smoother(D), rounds=12)[0]
 
@@ -172,7 +192,7 @@ class Painter:
         D = bq ** 2 - c @ c + r0 ** 2
         X = ray * (bq - np.sqrt(np.maximum(D, 0)))[..., None] - c
         n = X / r0 @ s.R[i]
-        ax = axis(self.gaze[i, 0] + (self.apart / 2 if e == "L" else -self.apart / 2), self.gaze[i, 1])
+        ax = self.looks(i, e)
         an = np.arccos(np.clip(n @ ax, -1, 1))
         an[D <= 0] = 2
         b = n @ self.rig.e[e]["B"].T
@@ -187,8 +207,9 @@ class Painter:
         block, used for skin and eyes in place of c."""
         N = size * ss
         t, n, on, ey = self.layers(i, box, N)
+        n, dark = creases.lay(self, i, box, N, n, on)
         B = Pixels.shading_basis(n)
-        t = t.clone()
+        t = t - dark[..., None]
         spots = []
         for e in "LR":
             if self.look is None:
@@ -462,9 +483,12 @@ def learn_eyes(sub, fit, skin):
         for a, (i, e) in enumerate(use):
             c[e][i] = c2[a]
         p.gaze[P.shot] = g2
+        p.turn[:] = np.array([1, -1])[:, None] * look["axes"]
+        for a, (i, e) in enumerate(use):
+            p.turn[i, "LR".index(e)] = P.turn[a].cpu().numpy()
         aim(p, c)
-        c = lids.corrected(p, c)
-        for f, v in ((f"eyelids_{tag}.npz", dict(L2=c["L"], R2=c["R"])), (f"eyegaze_{tag}.npz", dict(gaze2=p.gaze))):
+        c = lids.blinked(p.rig, lids.corrected(p, c))
+        for f, v in ((f"eyelids_{tag}.npz", dict(L2=c["L"], R2=c["R"])), (f"eyegaze_{tag}.npz", dict(gaze2=p.gaze, turn=p.turn))):
             z = dict(np.load(s.H / f))
             np.savez(s.H / f, **{**z, **v})
     np.savez(s.H / "eyecolour.npz", **look, size=size)

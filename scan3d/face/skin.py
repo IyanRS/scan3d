@@ -8,6 +8,7 @@ import nvdiffrast.torch as dr
 import torch
 
 from ..facefit import Model, Pixels, normals
+from . import fine
 from .common import EPS, F0, LOOP, MP, State, T64, cu, enc, gl, lids_of, lin
 from .heads import Crops
 from .lids import Rig
@@ -85,9 +86,8 @@ def bake(S, FL=None, T=2048, final=True, power=5):
     """The skin map at T x T from every shot, S as from setup, FL each shot's measured shifts. Not final: the plain common skin,
     where it was seen, and each shot's light. power: how strongly the sharpest agreeing shot wins the fine detail."""
     d, M, F, s, q, z, nr, fc, Pp = S
-    fcs = M.faces.int()[M.use[M.faces].all(1)].contiguous()
-    uvf = M.uvf[M.use[M.faces].all(1)].contiguous()
-    uv = torch.cat([M.uv * 2 - 1, torch.zeros_like(M.uv[:, :1]), torch.ones_like(M.uv[:, :1])], 1)[None].contiguous()
+    fcs, uvf, uv = fine.skin()
+    uv = torch.cat([uv * 2 - 1, torch.zeros_like(uv[:, :1]), torch.ones_like(uv[:, :1])], 1)[None].contiguous()
     rt, _ = dr.rasterize(gl(), uv, uvf, (T, T))
     on = rt[0, ..., 3] > 0
     N = len(s)
@@ -95,10 +95,11 @@ def bake(S, FL=None, T=2048, final=True, power=5):
     m1 = T // 512                                    # the light is worked out on a map of 512
     for i in range(N):
         im, k = native(d.sub, str(d.names[s[i]]))
-        r, _ = dr.rasterize(gl(), clip_of(q[i], z[i]), fcs, (1024, 1024))
-        zi, _ = dr.interpolate(z[i][None, :, None].contiguous(), r, fcs)
+        v = fine.points(torch.cat([q[i], z[i][:, None], fc[i][:, None], Pp[i].float(), nr[i]], 1))
+        r, _ = dr.rasterize(gl(), clip_of(v[:, :2], v[:, 2]), fcs, (1024, 1024))
+        zi, _ = dr.interpolate(v[None, :, 2:3].contiguous(), r, fcs)
         zi = torch.where(r[..., 3:] > 0, zi, torch.full_like(zi, 1e6))
-        a, _ = dr.interpolate(torch.cat([q[i], z[i][:, None], fc[i][:, None], Pp[i].float(), nr[i]], 1)[None].contiguous(), rt, fcs)
+        a, _ = dr.interpolate(v[None].contiguous(), rt, fcs)
         a = a[0]
         g = torch.stack([(2 * a[..., 0] + 1) / 512 - 1, (2 * a[..., 1] + 1) / 512 - 1], 2)[None]
         g0 = g
@@ -294,17 +295,17 @@ def flow_one(a):
 def realign(S, FL, mean, seen, Sh):
     """Draw the common skin in every frame, in that frame's light, and measure what shift would bring the photo onto it."""
     d, M, F, s, q, z, nr, fc, Pp = S
-    keep = M.use[M.faces].all(1)
-    fcs, uvf = M.faces.int()[keep].contiguous(), M.uvf[keep].contiguous()
+    fcs, uvf, uv0 = fine.skin()
     tx = torch.cat([mean, seen[None].float()])[None].permute(0, 2, 3, 1).contiguous()
     yy, xx = torch.meshgrid(*[(torch.arange(RES, device="cuda") + .5) / RES * 2 - 1] * 2, indexing="ij")
     G0 = torch.stack([xx, yy], 2)[None]
 
     def job(i):
         im, k = native(d.sub, str(d.names[s[i]]))
-        r, _ = dr.rasterize(gl(), clip_of(q[i], z[i]), fcs, (RES, RES))
-        uv, _ = dr.interpolate(M.uv[None].contiguous(), r, uvf)
-        n, _ = dr.interpolate(fc[i][None, :, None].contiguous(), r, fcs)
+        v = fine.points(torch.cat([q[i], z[i][:, None], fc[i][:, None]], 1))
+        r, _ = dr.rasterize(gl(), clip_of(v[:, :2], v[:, 2]), fcs, (RES, RES))
+        uv, _ = dr.interpolate(uv0[None].contiguous(), r, uvf)
+        n, _ = dr.interpolate(v[None, :, 3:].contiguous(), r, fcs)
         t = dr.texture(tx, uv.contiguous(), filter_mode="linear")[0]
         sh = dr.texture(Sh[i].cuda().float()[None].permute(0, 2, 3, 1).contiguous(), uv.contiguous(), filter_mode="linear")[0]
         ref = (t[..., :3] + sh).mean(2)

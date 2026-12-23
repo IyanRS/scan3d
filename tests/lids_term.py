@@ -9,7 +9,7 @@ import numpy as np
 
 from face_made_up import MP, Model, State, check, done, heads, landmarks, save
 from scan3d.face.common import BALL, CURVE
-from scan3d.face.lids import Rig, solve
+from scan3d.face.lids import Rig, blinked, solve
 
 rng = np.random.default_rng(0)
 M = Model(MP)
@@ -49,6 +49,16 @@ for e in "LR":
     r = np.linalg.norm(Q[:, ids] - Q[:, a:b].mean(1)[:, None], axis=2)
     r0 = np.linalg.norm(s.P[:, ids] - s.P[:, a:b].mean(1)[:, None], axis=2)
     check(f"{e}: deepest any lid point sinks into the eyeball, mm", ((np.minimum(r0, rig.e[e]['r0']) - r) * 1e3).max(), .01)
+# lids close together: a slit beside a shut eye is shut, beside an open one it is not
+z = np.array([-.004, 0., .004])
+gap = lambda c, e: ((rig.line(e, "U", z) + c[e][:, 0] @ rig.basis(e, 0, z).T) - (rig.line(e, "L", z) + c[e][:, 1] @ rig.basis(e, 1, z).T)
+    ).mean(1) * 13.3
+c = {e: np.zeros((3, 2, 4)) for e in "LR"}
+for e, mm in (("L", (rig.near - 1, rig.near - 1, 7.)), ("R", (rig.near + 1, 7., rig.near + 1))):
+    c[e][:, 0, 0] = 1 - np.array(mm) / gap(c, e)
+b = blinked(rig, c)
+check("a slit beside a shut eye stays open, mm", gap(b, "R")[0] - rig.near, 0)
+check("other eyes moved, mm", max(np.abs(gap(b, "R") - gap(c, "R"))[1:].max(), np.abs(gap(b, "L") - gap(c, "L")).max()), 1e-6)
 far = np.setdiff1d(np.arange(3931), np.r_[rig.e["L"]["ids"], rig.e["R"]["ids"]])
 check("rest of the face moved, mm", np.abs(Q[:, far] - s.P[:, far]).max() * 1e3, 1e-9)
 done("lids")

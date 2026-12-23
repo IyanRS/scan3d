@@ -48,9 +48,9 @@ class Blockers:
             Z.append(torch.where(r[..., 3:] > 0, z, torch.full_like(z, -9.)).permute(0, 3, 1, 2))
         self.Z = torch.cat(Z)
 
-    def reach(self, X, n, pick=slice(None)):
-        """How much of each direction's light arrives at points X (m,3) with normals n (m,3): (m,K)."""
-        D, B, Z = self.D[pick], self.B[pick], self.Z[pick]
+    def open(self, X, n, pick=slice(None)):
+        """How much of the way to each direction is free from points X (m,3) with normals n (m,3): (K,m)."""
+        B, Z = self.B[pick], self.Z[pick]
         q = torch.einsum("kij,mj->kmi", B, X + n * BIAS - self.c) / self.h
         o = 0
         for dx, dy in TAPS:
@@ -58,7 +58,12 @@ class Blockers:
             z = torch.nn.functional.grid_sample(Z, g[:, :, None], mode="nearest", align_corners=False,
                 padding_mode="border")[:, 0, :, 0]
             o = o + ((q[..., 2] - z) * self.h > -BIAS).float() / len(TAPS)
-        return (o * (D @ n.T + WRAP).clamp_min(0) / (1 + WRAP)).T
+        return o
+
+    def reach(self, X, n, pick=slice(None), o=None):
+        """How much of each direction's light arrives at points X (m,3) with normals n (m,3): (m,K). o: from open, if known."""
+        o = self.open(X, n, pick) if o is None else o
+        return (o * (self.D[pick] @ n.T + WRAP).clamp_min(0) / (1 + WRAP)).T
 
     def shade(self, X, n, x, chunk=120000):
         """Log light arriving at X from lights x (K,3): (m,3). Lights that are off cost nothing."""
