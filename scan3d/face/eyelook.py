@@ -131,7 +131,7 @@ class Patches:
             box = (q[0] - sd / 2, q[1] - sd / 2, sd)
             cut = slice((W - Hh) // 2, (W - Hh) // 2 + Hh)
             sc = sd * k / W
-            A = np.float32([[sc, 0, (box[0] + .5) * k + sc / 2 - .5], [0, sc, (box[1] + .5) * k + sc / 2 - .5]])
+            A = np.float32([[sc, 0, box[0] * k + sc / 2 - .5], [0, sc, box[1] * k + sc / 2 - .5]])
             x = im.astype(np.float32)
             x = cv2.GaussianBlur(x, (0, 0), .4 * sc) if sc > 1 else x
             x = cv2.warpAffine(x, A, (W, W), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
@@ -163,8 +163,8 @@ class Patches:
             up, h1 = ball(g["rl"][0])
             lo, h2 = ball(g["rl"][1])
             turn = lambda v: (v @ g["B"][0], np.arctan2(v @ g["B"][1], v @ g["B"][2]))
-            m = cv2.warpAffine(cv2.erode(p.mask[i].astype(np.uint8), np.ones((3, 3))), np.float32([[sd / W, 0, box[0] + .5 * sd / W],
-                [0, sd / W, box[1] + .5 * sd / W]]), (W, W), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+            m = cv2.warpAffine(cv2.erode(p.mask[i].astype(np.uint8), np.ones((3, 3))), np.float32([[sd / W, 0, box[0] + .5 * sd / W - .5],
+                [0, sd / W, box[1] + .5 * sd / W - .5]]), (W, W), flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
             w = w.reshape(W, W) * h1 * h2
             isl = np.zeros(W * W, bool)
             isl[lid[0]] = True

@@ -7,7 +7,7 @@ import torch
 from scipy.ndimage import distance_transform_edt
 
 from ..facefit import Model, Pixels, expm, normals
-from . import eyelook, lids
+from . import eyelook, glint, lids
 from . import teeth_shape as ts
 from .common import (BALL, EPS, F0, KP_LO, KP_UP, MP, State, T64, cu, enc, gl, label_in, lids_of, lin, photo)
 from .gaze import axis, clear, clearest
@@ -58,6 +58,16 @@ class Painter:
         self.look = dict(np.load(f)) if f.exists() else None
         if self.look and "size" in self.look:
             self.iris = self.iris * float(self.look.pop("size"))
+
+        f = s.H / f"lamps_{tag}.npz"
+        self.lamps = dict(np.load(f)) if f.exists() else None
+
+    def lamps_of(self, i, j):
+        """The lamps mirrored in eye j of shot i: direction in the camera, area (mm2) and linear light of each."""
+        if self.lamps is None:
+            return []
+        a = self.lamps["area"][i, j]
+        return [(self.lamps["lamp"][i, j, l], a[l], self.lamps["rgb"][i, j, l]) for l in np.flatnonzero(np.nan_to_num(a) > 0)]
 
     def set_lids(self, c):
         """Moves the lids to settings c (None: as the head has them)."""
@@ -173,30 +183,16 @@ class Painter:
         t, n, on, ey = self.layers(i, box, N)
         B = Pixels.shading_basis(n)
         t = t.clone()
-        dn = cu(np.random.default_rng(0).standard_normal((4000, 3)))
-        dn = torch.nn.functional.normalize(dn, dim=1)
-        cam = self.s.R[i].T @ np.array([0, 0, -1.])
-        lum = (Pixels.shading_basis(dn) @ c).mean(1)
-        lum[(dn @ cu(cam)) < .1] = -9
-        Ld = dn[lum.topk(40).indices].mean(0)
-        Ld = (Ld / Ld.norm()).cpu().numpy()
         spots = []
         for e in "LR":
             if self.look is None:
                 continue
-            an, nn, du, dl = self.eye_maps(i, e, box, N)
-            # the cornea bulges: lights from the side still show near the pupil
-            half = Ld + cam
-            half /= np.linalg.norm(half)
-            ax = axis(self.gaze[i, 0] + (self.apart / 2 if e == "L" else -self.apart / 2), self.gaze[i, 1])
-            lim = np.arcsin(self.iris / 13)
-            tw = np.arccos(np.clip(half @ ax, -1, 1))
-            side_ = half - ax * (half @ ax)
-            side_ /= np.linalg.norm(side_) + 1e-9
-            a_ = min(tw * .6, .6 * lim)
-            spot = ax * np.cos(a_) + side_ * np.sin(a_)
-            g = 1 / (1 + np.exp((np.degrees(np.arccos(np.clip(nn @ spot, -1, 1))) - 3.2) / .5)) * np.clip(du / .5, 0,
-                1)
+            du = self.eye_maps(i, e, box, N)[2]
+            g = np.zeros((N, N, 3))
+            for lamp, area, rgb in self.lamps_of(i, "LR".index(e)):
+                at = (np.arange(N) + .5) / N * box[2] - .5
+                g += glint.disc(self, i, e, lamp, area, *np.meshgrid(at + box[0], at + box[1]))[..., None] * rgb
+            g *= np.clip(du / .5, 0, 1)[..., None]
             spots.append((e, cu(g)))
         sh = (B @ c).to(t.dtype)
         if sun is not None:
@@ -214,7 +210,7 @@ class Painter:
         for e, g in spots:
             k = torch.tensor(eyelook.paint(self, i, e, box, N, x, sh, on, ey, self.look), device="cuda")
             X = x.reshape(-1, 3)
-            X[k] += g.to(x.dtype).reshape(-1, 1)[k] * (.75 - X[k]).clamp_min(0)
+            X[k] += g.to(x.dtype).reshape(-1, 3)[k]
             if sun is not None:
                 bare = ey.clone()                    # eyeball that the ray meets at its very edge has no place on it
                 bare.view(-1)[k] = False
@@ -465,6 +461,8 @@ def learn_eyes(sub, fit, skin):
     v = np.exp(look["rad"])
     print("colours, linear RGB: pupil", v[0].round(3), "iris", v[4].round(3), "white", v[8].round(3))
     np.savez(s.H / "eyecolour.npz", **look, size=size)
+    for tag in ("fit", "held"):
+        glint.save(Painter(sub, tag, fit, skin), tag)
 
 
 def aim(p, c):

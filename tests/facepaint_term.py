@@ -52,12 +52,12 @@ with tempfile.TemporaryDirectory() as d:
     off = []
     lab = np.zeros((n, 512, 512), np.uint8)
     for i in range(n):
-        x = p.paint(i, (-.5, -.5, 512), 768, light[i], ss=2)
+        x = p.paint(i, (0, 0, 512), 768, light[i], ss=2)
         paint.cv2.imwrite(str(s.sub / "head" / "crops" / s.names[i]), x)
-        kind, _, _, W, _, _ = p.mouth(i, (-.5, -.5, 512), 512)
+        kind, _, _, W, _, _ = p.mouth(i, (0, 0, 512), 512)
         kind, W = kind.cpu().numpy(), W.cpu().numpy()
         lab[i] = np.where(kind == 0, np.where(W < 14, 27, 26), np.where(kind >= 1, 28, 0))
-        nr = p.layers(i, (-.5, -.5, 512), 128)
+        nr = p.layers(i, (0, 0, 512), 128)
         B = paint.Pixels.shading_basis(nr[1])[nr[2] & ~nr[3]]
         off.append(float((B @ (p.light(i) - light[i])).abs().median()))
     check("light found again, log", np.median(off), .06)

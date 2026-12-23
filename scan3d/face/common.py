@@ -200,7 +200,7 @@ def number(name):
 def photo(im, k, box, N):
     """The part of a picture inside box (x0, y0, side in crop pixels) at N x N; k picture pixels per crop pixel."""
     sc = box[2] * k / N
-    A = np.float32([[sc, 0, (box[0] + .5) * k + sc / 2 - .5], [0, sc, (box[1] + .5) * k + sc / 2 - .5]])
+    A = np.float32([[sc, 0, box[0] * k + sc / 2 - .5], [0, sc, box[1] * k + sc / 2 - .5]])
     src = cv2.GaussianBlur(im, (0, 0), .4 * sc) if sc > 1 else im
     return cv2.warpAffine(src, A, (N, N), flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP)
 
