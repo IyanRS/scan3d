@@ -20,7 +20,7 @@ import torch
 from ..facefit import Model, Pixels
 from ..paths import MODELS, ROOT
 from .common import BALL, CURVE, MP, SKIN, V0, WORK
-from .heads import Crops
+from .heads import FIRM, Crops
 
 NET = ROOT / "third_party" / "RealDenseFace"
 WEIGHTS = MODELS / "realdenseface" / "weights"
@@ -152,6 +152,50 @@ def bare_face():
     return SKIN & (np.arange(len(q)) < BALL["L"][0]) & (z > -58) & (x < 73) & (y > -128) & (y < 68) & ~eye & ~upper & ~((x > 53) & (y > 6))
 
 
+USUAL = 11.                                          # degrees: the lens taken where the pictures do not tell
+LENSES = 6., 11., 20., 36.                           # degrees across a head crop: from the far end of a hall to arm's length
+SHARP = .35                                          # px: pictures that agree this well can show fine detail and small movements
+
+
+def common_lens(c, M, s, quiet, most=12):
+    """The lens that lets the shots agree best, one for all. The network lays every face out as if filmed from an ordinary
+    distance, whatever the true one was; the shape bends to make up for that. The pictures against each other tell. Where they
+    are far apart anyway (blurred, badly compressed) a small difference means nothing: the usual lens is left only as far as
+    they clearly ask for it."""
+    s = s[np.linspace(0, len(s) - 1, min(most, len(s))).astype(int)]
+    P, px = Pixels(M, c.pictures(s), masks=c.mask[s]), {}
+
+    def apart(a):
+        F = c.fit(M, s, a, 1e6, even_mm=2., bone_mm=.3).run(8)
+        d = []
+        P.refine(F, F.uv.clone(), 3, quiet=quiet, match=.6, reach=5., log=lambda x: None, tune=lambda f, x: d.append(x))
+        px[a] = d[-1]
+
+    for a in LENSES:
+        apart(a)
+    best = min(px, key=px.get)
+    for a in (best / 1.35, best * 1.35):             # closer around the best one
+        apart(a)
+    a = np.array(sorted(px))
+    d = np.array([px[k] for k in a])
+    print("shots apart by", ", ".join(f"{p:.2f} px at {k:.0f} deg" for k, p in zip(a, d)))
+    x = np.linspace(np.log(a[0]), np.log(a[-1]), 400)
+    y = np.interp(x, np.log(a), d)
+    good = x[y <= d.min() * (1 + .02 * max(1., d.min() / SHARP))]
+    return float(np.exp(np.clip(np.log(USUAL), good[0], good[-1])))
+
+
+def tune(F, px):
+    """How far the pictures are apart decides what is asked of them. Sharp ones: every movement of the face is as large as
+    it is in this footage, so that one that never happens cannot take from the shape. Blurred ones: no fine detail."""
+    F.W["expr"] = 30. / (F.e ** 2).mean(0).clamp(1 / (1 + 4 * min(1., SHARP / px) ** 2), 1.)
+    p = F.m.prior.clone()
+    if not hasattr(F, "plain"):
+        F.plain = p.clone()
+    p[F.m.fine] = F.plain[F.m.fine] * max(1., px / SHARP) ** 4
+    F.m.prior = p
+
+
 def fit(sub, name=FIT, views=VIEWS):
     """<name>.npz: one head for all shots, with every shot's lens, pose and expression."""
     from ..eyes import Lids, together
@@ -162,8 +206,6 @@ def fit(sub, name=FIT, views=VIEWS):
     ok = np.flatnonzero(c.usable & (err <= np.quantile(err[c.usable], .8)))
     s = ok[np.linspace(0, len(ok) - 1, min(views, len(ok))).astype(int)]
     M = Model(MP).add_modes(150)
-    F = c.fit(M, s, even_mm=2., bone_mm=.3).run(30)
-    print(f"{len(s)} of {len(ok)} good shots; landings fit to {F.info['rms']:.2f} px")
     ims = c.pictures(s)
     P = Pixels(M, ims, masks=c.mask[s])
     row = lambda z: (lambda o: [o[str(n)] for n in c.names[s]])({str(n): i for i, n in enumerate(z["names"])})
@@ -174,8 +216,13 @@ def fit(sub, name=FIT, views=VIEWS):
     k = row(z)
     lids = Lids(M, z["kp"][k], z["noise"][k], (CURVE["L"], CURVE["R"]), weight=5.)
     on = bare_face()
+    lens = common_lens(c, M, s, lids.around(6.)) if len(s) > 1 else 8.
+    M.add_face_modes()                               # the lens needs no fine detail
+    F = c.fit(M, s, lens, FIRM, even_mm=2., bone_mm=.3).run(30)
+    F.W["focal"] = 1.                                # from here on the pictures may move each shot's own
+    print(f"{len(s)} of {len(ok)} good shots; landings fit to {F.info['rms']:.2f} px, lens {lens:.1f} deg")
     P.refine(F, F.uv.clone(), 5, quiet=lids.around(6.), outline=lambda f: together(out.evidence(f, on, .25), lids.evidence(f)), match=.6,
-        reach=5., log=lambda x: print(x, flush=True))
+        reach=5., log=lambda x: print(x, flush=True), tune=tune)
     n = lambda x: x.detach().cpu().numpy()
     np.savez(H / f"{name}.npz", neutral=F.neutral(), faces=n(M.faces), names=c.names[s], fov=np.degrees(2 * np.arctan(256 / n(F.lf.exp()))),
         R=n(F.R), t=n(F.t), b=n(F.b), e=n(F.e), jaw=n(F.jaw), pp=c.pp[s])

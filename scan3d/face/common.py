@@ -13,6 +13,7 @@ SKIN_END = 3931                                      # vertices before this are 
 BALL = {"L": (3931, 4477), "R": (4477, 5023)}
 # Sapiens' 308 landmarks: lid edges and irises of the person's left and right eye
 KP_UP = {"L": np.arange(96, 113), "R": np.arange(120, 137)}
+KP_BROW = {"L": [88, 94, 91, 95, 89], "R": [79, 86, 82, 85, 80]}            # lower edge of the eyebrows, from the nose out
 KP_LO = {"L": np.arange(144, 161), "R": np.arange(161, 178)}
 IRIS = {"L": 272, "R": 281}
 # Sapiens' body-part labels
@@ -111,9 +112,10 @@ CURVE = lid_curves()
 
 class State:
     """The posed head of every shot: tag "fit" for the shots the shape was fitted to, "held" for the ones it never saw.
-    P (N,V,3) points in head space, R, t, f, pp the camera, q (N,V,2) where they land in the 512 crop."""
+    P (N,V,3) points in head space, R, t, f, pp the camera, q (N,V,2) where they land in the 512 crop. brows: with the brows moved as
+    brows.py found them, if it has."""
 
-    def __init__(self, sub, tag):
+    def __init__(self, sub, tag, brows=True):
         self.sub, self.tag = Path(sub), tag
         self.H = self.sub.joinpath(*WORK)
         z = np.load(self.H / f"eyestate_{tag}.npz")
@@ -124,6 +126,10 @@ class State:
         i = [o[n] for n in self.names]
         self.kp, self.noise = k["kp"][i].astype(float), k["noise"][i].astype(float)
         self.N = len(self.names)
+        if brows:
+            from . import brows as b
+            a = b.of(self)
+            self.P = self.P if a is None else b.move(self.X, self.P, a)
         self.C = self.cam(self.P)
         self.q = self.pix(self.C)
 

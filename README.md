@@ -132,7 +132,7 @@ The code lives in `scan3d/`: `observe.py` (perception), `identity.py`, `body_mod
 
 Work in progress, not yet part of `update`:
 - **Head**: `facefit.py` solves one head shape from many views, with `silhouette.py` (outlines) and `eyes.py` (eyelids) as evidence. `head.py`, `dense.py` and `head_shape.py` are earlier approaches to the same problem.
-- **Face**: `face/` goes from the videos to a finished head: sharp close-ups, the head's shape from many of them at once, eyelids and gaze per shot, how eyes and lids look (`face/eyelook.py`), the fold of the upper lids (`face/fold.py`), the lamps mirrored in the eyes (`face/glint.py`), lips opened as seen, the person's own teeth (width, gaps, turn and shape of each) and a skin map made from pictures lined up on the skin, with light taken out that the head itself can block (`face/shade.py`). Head hair, eyebrows, moustache and beard become separate strands, with clean skin under them (`face/groom.py`). Nothing in it is set for one person; the one thing still read by eye is the edges of the lower front teeth (`--lower-edges`, optional). Whole moments of the video are kept out and only used to judge the result. `face/stages.py` lists the steps and files. To run it after `add`:
+- **Face**: `face/` goes from the videos to a finished head: sharp close-ups, the head's shape from many of them at once, eyelids and gaze per shot, how eyes and lids look (`face/eyelook.py`), the fold of the upper lids (`face/fold.py`), the lamps mirrored in the eyes (`face/glint.py`), lips opened as seen, eyebrows raised or drawn down as in each shot (`face/brows.py`), the person's own teeth (width, gaps, turn and shape of each) and a skin map made from pictures lined up on the skin, with light taken out that the head itself can block (`face/shade.py`). Head hair, eyebrows, moustache and beard become separate strands, with clean skin under them (`face/groom.py`). Nothing in it is set for one person; the one thing still read by eye is the edges of the lower front teeth (`--lower-edges`, optional). Whole moments of the video are kept out and only used to judge the result. `face/stages.py` lists the steps and files. To run it after `add`:
 
   ```powershell
   .\.venv\Scripts\python.exe -m scan3d sapiens alex        # segmentation, keypoints and depth maps
@@ -144,7 +144,7 @@ Work in progress, not yet part of `update`:
 - **Body under the clothes**: `underbody.py`, with `bake.py` and `skinfill.py` for its skin and `glb.py` to write it as glTF.
 - `degrade.py` spoils clean pictures in known ways (light, lens, blur, noise, compression) to test the above against a known truth.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model; `pose`, `lids`, `gaze`, `eyelook`, `glint`, `lips`, `teeth`, `shade`, `faceskin` and `facepaint` need the FLAME file and nvdiffrast).
+See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model; `headfit`, `pose`, `lids`, `brows`, `gaze`, `eyelook`, `glint`, `lips`, `teeth`, `shade`, `faceskin` and `facepaint` need the FLAME file and nvdiffrast).
 
 ## Test without SMPL-X or videos
 

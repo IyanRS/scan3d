@@ -12,20 +12,23 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
 from ..facefit import normals
-from .common import BALL, cu, enc, gl, lin
+from .brows import places
+from .common import BALL, KP_BROW, cu, enc, gl, lin
 from .shade import smoother
 
 COUNT = 60000                                        # points on the head, and again on the face alone
 BACK = np.array([0, -.6, -1.])                       # hair lies backwards and down where nothing tells root from tip
 MOST = 60.                                           # mm: outlines farther off are not this hair
-WIDTH = .11                                          # mm: a drawn strand stands for a few hairs
 STEPS = 22
-# per kind: strands per cm2; mm over which a border thins out; mm from the border where lines in a photo are the border's own
-HEAD = dict(head=True, many=85, edge=12., own=7., fine=.35, wide=2.)
-FACE = dict(head=False, many=170, edge=3., own=1.5, fine=.2, wide=.8)
-BROW, BEARD = (9., 1.2), (12., 3.)                   # mm: length and height of these hairs, as usual
+# per kind: strands per cm2; how wide each is drawn (mm; on the head it stands for a few hairs); mm over which a border thins out;
+# how much it shines against head hair; mm from the border where lines in a photo are the border's own
+HEAD = dict(head=True, many=85, width=.11, shine=1., edge=12., own=7., fine=.35, wide=2.)
+FACE = dict(head=False, many=500, width=.07, shine=.15, edge=3., own=1.5, fine=.2, wide=.8)
+BROW, BEARD = (7., 1.2), (12., 3.)                   # mm: length and height of these hairs, as usual
 DARK = .5                                            # log: hair on a face is at least this much darker than its skin
 PATCH = .5, 1.                                       # cm2, log: smaller spots, or lighter in their darkest fifth, are stubble or shadow
+# single hairs of a brow or beard are drawn darker than the skin map has it there, what is between them lighter
+HAIRS, UNDER = .85, 1.06
 COVER = .25, .8                                      # share of hair in a colour from which there is some, and from which it is dense
 
 
@@ -242,6 +245,10 @@ def face_hair(p, tex, lips=None):
     colour = np.median(np.exp(c[k & (v <= np.quantile(v[k], .25))]), 0)
     share = np.clip((base - v) / (base - .9 * least).clip(.01), 0, 1) * zone
     share = S.spread(share[:, None], np.full(len(share), 1.), 6)[:, 0] * zone
+    line = (places(p)[[KP_BROW[e] for e in "LR"]] - mid) * 1e3
+    for j, a in zip((q[:, 0] > 0, q[:, 0] < 0), line) if np.isfinite(line).all() else ():
+        a, j = np.abs(a[np.argsort(np.abs(a[:, 0]))]), j & brow                  # shadow of the socket under a brow is no hair
+        share[j] *= np.clip((y[j] - np.interp(x[j], a[:, 0], a[:, 1])) / 1.5 + .7, 0, 1)
     t = np.clip((share - COVER[0]) / (COVER[1] - COVER[0]), 0, 1)
     dense = t * t * (3 - 2 * t)
     k = np.flatnonzero(dense > .3)                   # patches of hair, each of some size
@@ -266,7 +273,7 @@ def face_hair(p, tex, lips=None):
     way = ways(S, T, usual, inside, FACE, .5)
     L, H = (np.where(brow, BROW[k], BEARD[k]) for k in (0, 1))
     print(f"hair on the face: brows {dense[brow].sum() * S.area:.1f} cm2, moustache and beard {dense[beard].sum() * S.area:.1f} cm2")
-    return S, dict(dense=dense, inside=inside, high=H, long=L, way=way, kind=FACE, skin=skin, share=share, colour=colour)
+    return S, dict(dense=dense, inside=inside, high=H, long=L, way=way, kind=FACE, skin=skin, share=share, colour=colour, map=c)
 
 
 def bare(p, tex, parts):
@@ -313,7 +320,9 @@ def grow(S, g, loose=1., seed=0):
     if count < 20:
         return None
     small = not kind["head"]
-    root = rng.choice(len(Q), count, p=g["dense"] / g["dense"].sum())
+    many = g["dense"] * np.clip(g["share"], 0, 1) if small else g["dense"]
+    count = int(count * many.sum() / g["dense"].sum())
+    root = rng.choice(len(Q), count, p=many / many.sum())
     x = Q[root] + unit(np.cross(n[root], rng.normal(size=(count, 3)))) * rng.uniform(0, .0005 if small else .0012, (count, 1))
     # tufts: neighbours lean the same way and meet towards their tips
     tufts = rng.choice(count, max(count // (12 if small else 45), 1), replace=False)
@@ -389,6 +398,8 @@ class Hair:
         self.each = cu(np.random.default_rng(1).normal(-.04, .28, self.n))[:, None].expand(self.n, k).reshape(-1, 1)
         self.toned()
         a = (torch.arange(self.n, device="cuda")[:, None] * k + torch.arange(k - 1, device="cuda")).reshape(-1) * 2
+        rows = lambda v: torch.cat([torch.full((len(q[2][0]) * k,), float(v(q[1]["kind"])), device="cuda") for q in self.parts])
+        self.width, self.fur, self.gloss = (rows(v)[:, None] for v in (lambda d: d["width"], lambda d: not d["head"], lambda d: d["shine"]))
         self.F = torch.stack([torch.stack([a, a + 1, a + 2], 1), torch.stack([a + 1, a + 3, a + 2], 1)], 1).reshape(-1, 3).int()
 
     def posed(self, p, i):
@@ -416,22 +427,25 @@ class Hair:
             td = t[j] @ block.D[on].T
             v = torch.nn.functional.normalize(eye - P[j], dim=1)
             tv = (t[j] * v).sum(1, keepdim=True)
-            shade = .3 + .7 * self.deep[j]
+            fur = self.fur[j] > 0                    # short hair lies in the open, lit much as the skin is
+            shade = torch.where(fur, 1., .3 + .7 * self.deep[j])
             # soft light round the hair, and the cone of a mirror's reflection, turned a little
             c = torch.cos(torch.asin(td.clamp(-.999, .999)) + torch.asin(tv.clamp(-.999, .999)) + 2 * self.TILT).clamp_min(0)
             r = R[self.at[j]] * shade
-            yield r * (1 - td ** 2).clamp_min(0).sqrt(), r * shade * c ** self.SHARP
+            side = (1 - td ** 2).clamp_min(0).sqrt()
+            yield r * torch.where(fur, .8 + .25 * side, side), r * shade * c ** self.SHARP
 
     def lit(self, p, i, sun, P, Q, n):
         """Colour of every strand point in the light of a shot."""
         block, x = sun
         on = torch.nonzero(x.amax(1) > 1e-3 * x.max())[:, 0]
-        c, g = self.colour, self.colour.mean(1, keepdim=True) * self.shine * self.tint
+        c, g = self.colour, self.colour.mean(1, keepdim=True) * self.shine * self.tint * self.gloss
         got = [(a @ x[on], b @ x[on]) for a, b in self.answers(p, i, block, on, P, Q, n)]
         return (torch.cat([a for a, _ in got]) * c + torch.cat([b for _, b in got]) * g) * self.own
 
     def cast(self, p, i, box, N, P):
-        """Strands P and the head drawn at N pixels: the rasterizer's answer, faces, and how many of them are the head's."""
+        """Strands P and the head drawn at N pixels: the rasterizer's answer, faces, how many points are the head's, and how much of the
+        pixels it is drawn on each strand point really covers (short hair only: long hair lies in many layers)."""
         s = p.s
         C = P @ cu(s.R[i]).T + cu(s.t[i])
         z = C[:, 2]
@@ -441,14 +455,15 @@ class Hair:
         d = torch.cat([w[:, 1:] - w[:, :-1], w[:, -1:] - w[:, -2:-1]], 1).reshape(-1, 2)
         d = torch.nn.functional.normalize(torch.stack([-d[:, 1], d[:, 0]], 1), dim=1)
         thin = (1 - .6 * torch.linspace(0, 1, k, device="cuda") ** 2).repeat(self.n)[:, None]
-        half = ((WIDTH * 1e-3 * float(s.f[i]) / z / box[2])[:, None] * thin).clamp_min(1. / N)      # at least a pixel wide
+        true = self.width * 1e-3 * float(s.f[i]) / z[:, None] / box[2] * thin
+        half = true.clamp_min(1. / N)                # at least a pixel wide
         u = torch.stack([u - d * half, u + d * half], 1).reshape(-1, 2)
         H = cu(p.C2[i])
         U, Z = torch.cat([to(H), u]), torch.cat([H[:, 2], z.repeat_interleave(2)])
         dz = (Z - Z.min()) / (Z.max() - Z.min()) * 1.6 - .8
         F = torch.cat([p.fc, self.F + len(H)]).contiguous()
         r, _ = dr.rasterize(gl(), torch.stack([U[:, 0] * Z, U[:, 1] * Z, dz * Z, Z], 1)[None].contiguous(), F, (N, N))
-        return r, F, len(H)
+        return r, F, len(H), torch.where(self.fur > 0, true / half, 1.)
 
     def seen(self, p, i, sun, im=None, size=160):
         """The hair's pixels in a shot at size pixels: strand point in front (m,), what the photo has there (m,3), answers to every
@@ -459,7 +474,7 @@ class Hair:
             self._of, self._label = s, labels(s)
         label, hair_, skin_, _ = self._label
         P, Q, n = self.posed(p, i)
-        r, _, _ = self.cast(p, i, (0, 0, 512), size, P)
+        r, *_ = self.cast(p, i, (0, 0, 512), size, P)
         small = lambda m: torch.tensor(cv2.erode(cv2.resize(m.astype(np.uint8), (size, size), interpolation=cv2.INTER_NEAREST),
             np.ones((3, 3))) > 0, device="cuda")
         y = cu(lin(cv2.resize(im, (size, size), interpolation=cv2.INTER_AREA)[..., ::-1] / 255.))
@@ -521,21 +536,22 @@ class Hair:
             self.sphere = sun[0].D
             S.append((sun[1].float(), [a if a.dtype == torch.long else a.float() for a in self.seen(p, i, sun, im)]))
         # Light only ever comes on top of what the skin shows, so the colour is that of the shots where the hair is darkest. On a face
-        # hair is a narrow strip with skin showing through and beside it: there, that of its darkest pixels
+        # skin shows between hairs; what the skin map has where they are densest is their colour (a hair turns part of its side away)
         head = [q[1]["kind"]["head"] for q in self.parts]
         is_head = torch.tensor(head, device="cuda")
         found, ratio = [], []
         for a in range(len(self.parts)):
+            if not head[a]:
+                found.append((self.parts[a][1]["colour"] / .8).clip(2e-3, .8))
+                continue
             C = []
             for x, (v, y, soft, high, q, _) in S:
                 k = q == a
                 if k.sum() < 40:
                     continue
                 e = y[k] / (soft[k] @ x).clamp_min(1e-2)
-                k_ = e.mean(1) <= torch.quantile(e.mean(1), 1. if head[a] else .1)
-                C.append(e[k_].median(0)[0].cpu().numpy())
-                if head[a]:
-                    ratio.append(((soft[k] @ x).median() / (high[k] @ x).median().clamp_min(1e-6)).item())
+                C.append(e.median(0)[0].cpu().numpy())
+                ratio.append(((soft[k] @ x).median() / (high[k] @ x).median().clamp_min(1e-6)).item())
             C = np.array(C) if C else np.full((1, 3), .02)
             C = C[np.argsort(C.mean(1))][:max(len(C) * 6 // 10, 1)]
             found.append(np.median(C, 0).clip(2e-3, .8))
@@ -614,26 +630,41 @@ class Hair:
         c = np.asarray(colours[0], float)
         self.tint = cu(c / c.mean())
         self.parts = [(*q[:3], np.asarray(c, float)) for q, c in zip(self.parts, colours)]
-        self.colour = cu(np.concatenate([np.tile(c, (len(o), 1)) for c, o in zip(colours, self.off)]))
+        # hair on a face is seen best in the skin map, spot by spot
+        self.colour = cu(np.concatenate([np.exp(q[1]["map"])[j] * HAIRS if "map" in q[1] else np.tile(q[3], (len(j), 1))
+            for q, j in zip(self.parts, self.place)]))
 
     def draw(self, p, i, box, size, x, sun, ss=3):
         """Hair over a finished drawing x (BGR picture from Painter.draw), or alone on black without one."""
         N = size * ss
         P, Q, n = self.posed(p, i)
-        r, F, h = self.cast(p, i, box, N, P)
-        c = torch.cat([torch.zeros(h, 3, device="cuda"), self.lit(p, i, sun, P, Q, n).float().repeat_interleave(2, 0)])
+        r, F, h, cover = self.cast(p, i, box, N, P)
+        c = torch.cat([torch.zeros(h, 4, device="cuda"), torch.cat([self.lit(p, i, sun, P, Q, n).float(), cover.float()],
+            1).repeat_interleave(2, 0)])
         o, _ = dr.interpolate(c[None].contiguous(), r, F)
-        on = (r[0, ..., 3:] > len(p.fc)).float()
-        y = torch.nn.functional.avg_pool2d(torch.cat([o[0] * on, on], 2).permute(2, 0, 1)[None], ss)[0].permute(1, 2, 0)
+        on = (r[0, ..., 3:] > len(p.fc)).float() * o[0, ..., 3:]
+        y = torch.nn.functional.avg_pool2d(torch.cat([o[0, ..., :3] * on, on], 2).permute(2, 0, 1)[None], ss)[0].permute(1, 2, 0)
         alone = x is None
         base = torch.zeros_like(y[..., :3]) if alone else cu(lin(x[..., ::-1] / 255.)).clone()
         # the skin between the roots lies in their shade
         X = p.points(i, box, size, V=p.s.X)
         q = X.abs().sum(2) > 0
         for S, g, _, c in [] if alone else self.parts:
+            if not g["kind"]["head"]:                # hairs too fine to be seen one by one, as dense as the skin map had them
+                d, j = S.tree.query(X[q].cpu().numpy(), k=6, distance_upper_bound=.004, workers=4)
+                e = np.where(np.isfinite(d), 1 / (d.clip(max=1) + 3e-4), 0)
+                j, e = j.clip(max=len(S.Q) - 1), e / e.sum(1, keepdims=True).clip(1e-9)
+                w = ((np.clip((g["share"] - .12) / .2, 0, 1) * (g["dense"] > .02))[j] * e).sum(1)
+                c_ = (np.exp(g["map"])[j] * e[..., None]).sum(1) * UNDER if "map" in g else np.tile(c, (len(w), 1))
+                at = np.flatnonzero(w > .01)
+                k = torch.nonzero(q)[torch.tensor(at, device="cuda")]
+                Y, m = p.points(i, box, size)[k[:, 0], k[:, 1]], p.layers(i, box, size)[1][k[:, 0], k[:, 1]]
+                w = cu(w[at])[:, None]
+                base[k[:, 0], k[:, 1]] = base[k[:, 0], k[:, 1]] * (1 - w) + sun[0].shade(Y, m, sun[1]).exp() * cu(c_[at]) * w
+                continue
             d, j = S.tree.query(X[q].cpu().numpy(), distance_upper_bound=.004, workers=4)
             j = j.clip(max=len(S.Q) - 1)
-            w = np.clip((g["inside"][j] + 1) / 9, 0, 1) if g["kind"]["head"] else g["dense"][j] * .6
+            w = np.clip((g["inside"][j] + 1) / 9, 0, 1)
             w = cu(w * w * (3 - 2 * w) * np.isfinite(d))[:, None]
             under = sun[0].shade(cu(S.at(p.P2[i])[j]), cu(unit(S.at(p.nr[i].cpu().numpy()))[j]), sun[1]).exp() * cu(c) * .5
             base[q] = base[q] * (1 - w) + under * w
@@ -735,7 +766,7 @@ def hair_score(sub, fit="face", skin="", size=512):
         sun = p.sun(i, im)
         h.sphere = sun[0].D
         P, *_ = h.posed(p, i)
-        r, _, _ = h.cast(p, i, (0, 0, 512), size, P)
+        r, *_ = h.cast(p, i, (0, 0, 512), size, P)
         f = ((r[0, ..., 3] - 1).long() - len(p.fc)).clamp_min(0)
         part = torch.cat([torch.full((len(o),), a, device="cuda") for a, o in enumerate(h.off)])
         on = ((r[0, ..., 3] > len(p.fc)) & is_head[part[h.F[f][..., 0].long() // 2]]).cpu().numpy()

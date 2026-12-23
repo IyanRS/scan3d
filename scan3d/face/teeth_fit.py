@@ -380,6 +380,13 @@ def many(v, p, say=print, lum=None, only=None):
 def lower(v, P, D, G, X, S, y, say=print, lum=None):
     """The lower row by itself, from several sizes and positions, then both rows in full."""
     b, k = v.row(False)
+    if len(k) < FEW:                                 # hardly ever seen: average teeth, as large as the upper ones are
+        say(f"  lower row shows in only {len(k)} shots: average ones")
+        P, D, X = P.copy(), D.copy(), X.copy()
+        P[7:] = y, *mp.START[8:]
+        P[9] = 1.05 / P[0]
+        D[14:], X[:, 6:] = 0, 0
+        return fit(v, P, D, G, X, S, [(30, 1.6, False)], False, lum=lum, log=say)
     lb = None if lum is None else lum[torch.tensor(k, device="cuda")]
     A = []
     for size in (.85, 1.0):
@@ -453,7 +460,7 @@ def fit_teeth(sub, lower_edges=None, out="teethfit.npz"):
     none = (np.zeros((28, 11)), np.zeros(2))
     print(f"{len(v.ids)} shots, {len(te.ids)} unseen")
     empty = dict(x_held=np.zeros((0, 12)), gx_held=np.zeros((0, 12)), ids_held=te.ids)
-    if len(v.ids) < FEW:
+    if len(v.ids) < FEW or len(v.row(True)[1]) < FEW:
         print("teeth show too seldom: average ones instead")
         np.savez(v.st.H / out, p=p1, d=none[0], g=none[1], sh=SH, x_fit=np.zeros((1, 12)), ids_fit=np.zeros(0, int), p1=p1,
             **{**empty, "ids_held": np.zeros(0, int)})
@@ -484,6 +491,8 @@ def fit_teeth(sub, lower_edges=None, out="teethfit.npz"):
     xa = fit(te, p1, *none, pose_shots(te, p1, *none, SH, [x0]), SH, last, False, slack=SX_LOW)[3]
     for up in (True, False):
         w, k = te.row(up)
+        if not len(k):
+            continue
         a, b = score(w, p1, *none, xa[k], SH), score(w, p, d, g, xh[k], sh)
         print(f"  unseen, {'upper' if up else 'lower'} row, {len(k)} shots: explained, average teeth {np.median(a[0]):.2f}, "
             f"their own {np.median(b[0]):.2f}; gaps and edges {np.median(a[2]):.2f}, {np.median(b[2]):.2f}")

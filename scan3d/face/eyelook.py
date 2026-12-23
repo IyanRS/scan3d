@@ -16,13 +16,14 @@ UNDER = np.array([0, .4, .8, 1.3, 2, 3, 4.5, 7])                          # mm b
 OVER = np.array([0, .4, .8, 1.5, 3])                                      # mm above the lower lid
 ALONG = np.array([-1, -.8, -.55, -.25, 0, .25, .55, .8, 1])               # inner to outer corner
 AWAY = np.array([.3, 1., 1.7, 2.6, 3.6, 4.8, 6.2, 8, 10.5])               # mm of skin from the edge of the lid; the rim is like its edge
-NARROW = 5.                                       # mm more than shut: eyes up to this open are tried shut as well
+NARROW = 3.                                       # mm more than shut: eyes that landmarks have up to this open are tried shut as well
 OPEN = np.array([.5, 4., 10.])                                            # mm between the lids
 DARK = .012                                       # colour of a closed eye's lash line
 RIM = 1.5                                         # mm: skin nearer the edge than this takes its bare colour from beyond it
 SPREAD = .8                                       # mm: over how much of it that colour is smoothed
 WIDE = 1.2                                        # log: the misfit that still pulls fully when lining up starts
 REACHED = 8                                       # pixels of a patch over which it may be blurred
+LAND, ALIKE = .4, .8                              # mm: how far landmarks stray from a lid's edge, by chance and always alike
 BEST = 5                                          # eyes that set the scale of how much each one says
 REACH = 9.                                                                # mm of lid skin that is drawn this way
 
@@ -447,7 +448,13 @@ def own_colours(P, c, gz, shift):
     return rad, float(size[0])
 
 
-def reopened(P, c, miss):
+def narrow_ones(P):
+    """Which eyes the landmarks have shut or nearly so."""
+    y = P.line + torch.einsum("npkb,npb->npk", P.B, P.c0)
+    return (y[:, 0] - y[:, 1])[:, 21:27].mean(1) * 13.3 < type(P.p.rig).near + NARROW
+
+
+def reopened(P, c, miss, narrow):
     """Settings c (n,2,4) of narrow eyes tried shut and more or less open: lids that were set out on the wrong side of shut never get
     across by small steps, as a white slit looks nothing like lashes. Another opening has to fit clearly better, but shut may be a bit
     worse where nobody saw an iris. miss(c): misfit of each eye. Gives the settings and which changed."""
@@ -465,7 +472,7 @@ def reopened(P, c, miss):
             m = miss(q)
             if want < 0:
                 m = torch.where(P.iris, m, m * .8)
-            j = (m < best) & (now < P.p.rig.near + NARROW)
+            j = (m < best) & narrow
             at[j], best[j], changed[j] = q[j], m[j], True
     return at, changed
 
@@ -477,7 +484,7 @@ def line_up(P, look, free=True, steps=250, eff=400., say="", known=None):
     how far off they are is part of the look (edge, settings of both lids), found from all eyes together.
     Gives the look, lid settings (n,2,4), gaze (shots,2), shifts of the photos (n,2) mm, misfit (n)."""
     # few or small eyes must still be heard over what is assumed: the best ones count in full
-    weight = P.sure * (P.sharp ** 2 if free else 1)
+    weight = P.sure * P.sharp ** (2 if free else 1)
     best = (weight[P.open] if P.open.any() else weight).sort(descending=True)[0][:BEST].mean()
     weight = (weight / best).clamp(max=1)
     look = {k: cu(look[k]).clone().requires_grad_(free and (k != "rad" or known is None))
@@ -494,7 +501,7 @@ def line_up(P, look, free=True, steps=250, eff=400., say="", known=None):
     opt = torch.optim.Adam([dict(params=q, lr=0) for q in [[c], [gz], [off], [shift], [soften]] + learned])
     r = P.r[:, 1:, None] * 1e3
     d2 = lambda t, a: t.diff(dim=a).diff(dim=a).pow(2).sum()
-    first = None
+    first, narrow = None, narrow_ones(P)
     for it in range(steps):
         for q, lr in zip(opt.param_groups, RATE):
             q["lr"] = lr * min(1, 2 * (1 - it / steps))
@@ -508,7 +515,7 @@ def line_up(P, look, free=True, steps=250, eff=400., say="", known=None):
             with torch.no_grad():
                 miss = lambda q: P.mean(torch.log1p(((P.as_blurred(P.drawn(look, q, gz, off), blur)
                     - P.seen(shift)) / soft).pow(2)).mean(1))
-                q, moved = reopened(P, at, miss)
+                q, moved = reopened(P, at, miss, narrow)
                 c += q - at
                 if moved.any():
                     print(f"{say}{int(moved.sum())} narrow eyes opened or shut anew")
@@ -518,9 +525,12 @@ def line_up(P, look, free=True, steps=250, eff=400., say="", known=None):
         bad = data.detach() / P.sharp.clamp_min(.3)
         trust = weight / (1 + (bad / bad.median() / 1.5) ** 4)
         # the landmarks are good to about half a millimetre, the first gaze to about 4 degrees, the head's place to about 1.5 mm
-        bend = torch.einsum("npkb,npb->npk", P.B, c - P.c0) * r
-        prior = (bend / 1.).pow(2).mean(2).sum() * 2 + ((gz - P.g0) / .07).pow(2).sum() * 2 + (off / .3).pow(2).sum() \
-            + (shift / 1.5).pow(2).sum() * 2 + ((soften - .4) / .6).pow(2).sum()
+        bend, alike = (torch.einsum("npkb,npb->npk", P.B, v) * r for v in (c - P.c0, at - c))
+        bend2 = (bend / LAND).pow(2).mean(2)
+        # an open eye is where landmarks say; whether a narrow one is shut they often get wrong
+        prior = (torch.where(narrow[:, None], torch.log1p(bend2), bend2) + (alike / ALIKE).pow(2).mean(2)).sum() * 2 \
+            + ((gz - P.g0) / .07).pow(2).sum() * 2 + (off / .3).pow(2).sum() + (shift / 1.5).pow(2).sum() * 2 \
+            + ((soften - .4) / .6).pow(2).sum()
         reg = 0
         if free:
             # smooth, hardly tinted, hardly lighter than bare skin, alike where the lids meet; a black pupil, an even iris and white

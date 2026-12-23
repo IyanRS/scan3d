@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
             x = p.draw(i, (0, 0, 512), 768, torch.zeros(16, 3, device="cuda"), ss=1, sun=sun)
             x = true.draw(p, i, (0, 0, 512), 768, x, sun, ss=2)
             cv2.imwrite(str(d / "head" / "crops" / p.s.names[i]), np.clip(x + rng.normal(0, 2, x.shape), 0, 255).astype(np.uint8))
-            r, _, _ = true.cast(p, i, (0, 0, 512), 512, true.posed(p, i)[0])
+            r, *_ = true.cast(p, i, (0, 0, 512), 512, true.posed(p, i)[0])
             r = r[0, ..., 3].long().cpu().numpy() - 1
             k = (r - len(p.fc)).clip(0) // (2 * groom.STEPS)
             head = (r >= len(p.fc)) & (k < len(true.parts[0][2][0]))
@@ -88,9 +88,9 @@ off = lambda a, b: np.degrees(np.arccos(np.abs((a * b).sum(1)).clip(0, 1)))
 check("its direction, median degrees off", np.median(off(G["way"][k], way[i][k])), 15)
 check("its brightness, log", abs(np.log((c.mean() + h.shine * c.mean()) / (HAIR.mean() * 1.5))), .4)
 j = B.tree.query(Sf.Q)[1]
-got = Gf["dense"] > .3
+got, dull = Gf["dense"] > .3, groom.FACE["shine"]
 check("moustache where it grows, overlap", (got & lash[j]).sum() / (got | lash[j]).sum(), .75, True)
-check("its brightness, log", abs(np.log((cf.mean() + h.shine * cf.mean()) / (LIP.mean() * 1.5))), .5)
+check("its brightness, log", abs(np.log(cf.mean() * (1 + h.shine * dull) / (LIP.mean() * (1 + .5 * dull)))), .5)
 check("skin under it, log off", np.abs(Sf.colours(tex)[lash[j]] - np.log(SKIN)).mean(), .1)
 check("outline in unseen photos, overlap", np.median(R[:, 0]), .8, True)
 check("strands in unseen photos, degrees off", np.nanmedian(R[:, 1]), 20)

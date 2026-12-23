@@ -10,10 +10,12 @@ network  crops                                  stills.npz, preds.npz       wher
 marks    stills                                 crop_kp.npz                 lid and iris landmarks
 masks    stills                                 crop_skin, crop_soft        bare skin, outlines, mouth labels
 fit      all of the above                       <fit>.npz                   the head's shape
-poses    <fit>.npz, network output per crop     eyestate_{fit,held}.npz     every shot's posed head
+poses    <fit>.npz, network output per crop     eyestate_{fit,held}.npz     every shot's posed head; poses that went wrong put
+                                                                            right by landmarks
 lids     eyestate, crop_kp                      eyelids_{fit,held}.npz      lids moved to the landmarks
 gaze     eyelids                                eyecal, eyegaze_{fit,held}  iris size, where the eyes look
 lips     eyestate, crop_soft                    eyestate, mouthlabels_*     mouths opened as the lip labels say
+brows    eyestate, eyelids                      brows_{fit,held}.npz        how the brows are in every shot
 mouth    eyestate                               mouthfit.npz                average teeth in place
 teeth    mouthfit                               teethfit.npz                his or her own teeth
 skin     all of the above                       skin_<fit><tag>.npz         skin map
@@ -31,8 +33,8 @@ import time
 
 from .common import WORK
 
-ORDER = ("crops", "network", "marks", "masks", "fit", "poses", "lids", "gaze", "lips", "mouth", "teeth", "skin", "colours", "hair",
-    "score")
+ORDER = ("crops", "network", "marks", "masks", "fit", "poses", "lids", "gaze", "lips", "brows", "mouth", "teeth", "skin", "colours",
+    "hair", "score")
 
 
 def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
@@ -46,6 +48,10 @@ def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
         for t in ("fit", "held"):
             at("lids").open_as_seen(at("paint").Painter(sub, t))
 
+    def poses():
+        at("heads").save_states(sub, fit)
+        at("brows").right_poses(sub)
+
     def colours():
         at("paint").learn_eyes(sub, fit, tag)
         at("paint").learn_mouth(sub, fit, tag)
@@ -55,8 +61,8 @@ def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
         at("judge").mouth_score(sub, fit, tag)
         at("judge").mouth_brightness(sub, fit, tag)
         at("groom").hair_score(sub, fit, tag)
-    do = dict(poses=lambda: at("heads").save_states(sub, fit), lids=lids, gaze=lambda: at("gaze").fit_gaze(sub),
-        lips=lambda: at("lips").fit_lips(sub), mouth=lambda: at("mouth_place").place_mouth(sub),
+    do = dict(poses=poses, lids=lids, gaze=lambda: at("gaze").fit_gaze(sub),
+        lips=lambda: at("lips").fit_lips(sub), brows=lambda: at("brows").fit_brows(sub), mouth=lambda: at("mouth_place").place_mouth(sub),
         teeth=lambda: at("teeth_fit").fit_teeth(sub, lower_edges), skin=lambda: at("skin").bake_skin(sub, fit, tag),
         colours=colours, hair=lambda: at("groom").make(sub, fit, tag), score=score)
     given = at("inputs").STAGES

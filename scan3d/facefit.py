@@ -74,6 +74,7 @@ class Model:
                 lid = np.flatnonzero(skin & (np.abs(g) < 0.0015) & (out[:, 2] > 0))
                 self.balls.append((slice(int(a), int(b)), torch.tensor(lid, device=dev), t_(out[lid] / np.linalg.norm(out[lid], axis=1, keepdims=True))))
         self.prior = torch.ones(n_shape, device=dev, dtype=torch.float64)      # relative weight per shared unknown
+        self.fine = slice(0, 0)                      # which of them are fine detail of the face
         self.uv = torch.tensor(d["uvs"], device=dev, dtype=torch.float32) if "uvs" in d else None
         self.uvf = torch.tensor(d["uv_faces"].astype(np.int32), device=dev) if "uvs" in d else None
 
@@ -94,8 +95,33 @@ class Model:
         """Free-form shape on top of the model: the k smoothest wave patterns of the mesh, along x, y and z, solved with
         everything else. mm: how far a typical point may move before it costs as much as one unit of shape code.
         The eyeballs are not bent: each moves as a whole with the lids around it, and eye_mm further by itself."""
-        F = self.faces.cpu().numpy(); n = len(self.v); ids = np.flatnonzero(self.use.cpu().numpy())
-        new = -np.ones(n, int); new[ids] = np.arange(len(ids)); f = new[F]; f = f[(f >= 0).all(1)]
+        n = len(self.v); ids = np.flatnonzero(self.use.cpu().numpy()); U, lam = self.waves(ids, k)
+        G = np.zeros((n, 3, 3 * k))
+        W = np.zeros((n, k)); W[ids] = U * mm * 1e-3
+        for ball, lid, _ in self.balls: W[ball] = W[lid.cpu().numpy()].mean(0)
+        for a in range(3):
+            G[:, a, a * k:(a + 1) * k] = W
+        pr = np.tile(1 + lam / lam[k // 4], 3)       # rougher patterns cost more
+        own = np.zeros((n, 3, 3 * len(self.balls)))
+        for j, (ball, _, _) in enumerate(self.balls):
+            for a in range(3): own[ball, a, 3 * j + a] = eye_mm * 1e-3
+        return self.append(np.concatenate([G, own], 2), np.concatenate([pr, np.ones(own.shape[2])]))
+
+    def add_face_modes(self, k=200, mm=0.7, wide=0.065, high=0.085, up=0.03):
+        """Finer patterns on the front of the face alone. Those of the whole head are centimetres wide: too wide for the
+        groove above the lip or the rim of a lip. They fade out towards the edge of an oval around the nose."""
+        X = self.v.cpu().numpy(); u, l = self.lips; c = X[torch.cat([u, l]).cpu().numpy()]; c = c[np.abs(c[:, 0]).argmin()]
+        r = np.hypot((X[:, 0] - c[0]) / wide, (X[:, 1] - c[1] - up) / high)
+        ids = np.flatnonzero(self.use.cpu().numpy() & (r < 1) & (X[:, 2] > c[2] - 0.06)); U, lam = self.waves(ids, k)
+        W = np.zeros((len(X), k)); W[ids] = U * mm * 1e-3 * np.clip((1 - r[ids]) / 0.25, 0, 1)[:, None]
+        G = np.zeros((len(X), 3, 3 * k))
+        for a in range(3): G[:, a, a * k:(a + 1) * k] = W
+        self.fine = slice(len(self.prior), len(self.prior) + 3 * k)
+        return self.append(G, np.tile(1 + lam / lam[k // 4], 3))
+
+    def waves(self, ids, k):
+        """The k smoothest patterns over the points ids of the mesh, each of rms 1 (len(ids),k), and how rough each is."""
+        F = self.faces.cpu().numpy(); new = -np.ones(len(self.v), int); new[ids] = np.arange(len(ids)); f = new[F]; f = f[(f >= 0).all(1)]
         X = self.v.cpu().numpy()[ids]; I, J, W = [], [], []
         area = np.zeros(len(ids))
         for a, b, c in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
@@ -106,19 +132,12 @@ class Model:
         L = sp.diags(np.asarray(A.sum(1))[:, 0]) - A; M = sp.diags(area.clip(area.max() * 1e-6))
         lam, U = eigsh(L.tocsc(), k=k, M=M.tocsc(), sigma=-1.0, v0=np.random.default_rng(0).normal(size=len(ids)))
         U = U * np.sign(U[np.abs(U).argmax(0), np.arange(k)])                      # the same patterns every run
-        U = U / np.sqrt((U ** 2).mean(0))                                          # rms 1
-        G = np.zeros((n, 3, 3 * k))
-        W = np.zeros((n, k)); W[ids] = U * mm * 1e-3
-        for ball, lid, _ in self.balls: W[ball] = W[lid.cpu().numpy()].mean(0)
-        for a in range(3):
-            G[:, a, a * k:(a + 1) * k] = W
-        lam = np.maximum(lam, 0); pr = np.tile(1 + (lam / lam[k // 4]) ** 1.0, 3)    # rougher patterns cost more
+        return U / np.sqrt((U ** 2).mean(0)), np.maximum(lam, 0)
+
+    def append(self, G, prior):
+        """More shape unknowns: G (n,3,B), the cost of each."""
         t = lambda x: torch.tensor(x, device=self.dev, dtype=torch.float64)
-        own = np.zeros((n, 3, 3 * len(self.balls)))
-        for j, (ball, _, _) in enumerate(self.balls):
-            for a in range(3): own[ball, a, 3 * j + a] = eye_mm * 1e-3
-        G = np.concatenate([G, own], 2); pr = np.concatenate([pr, np.ones(own.shape[2])])
-        self.S = torch.cat([self.S, t(G)], 2); self.prior = torch.cat([self.prior, t(pr)])
+        self.S = torch.cat([self.S, t(G)], 2); self.prior = torch.cat([self.prior, t(prior)])
         self.Jd = torch.cat([self.Jd, torch.zeros(3, G.shape[2], device=self.dev, dtype=torch.float64)], 1)
         return self
 
@@ -453,17 +472,20 @@ class Pixels:
             if i % max(1, N // 6) == 0: self.show.append(np.hstack([self.b8(ims[i]), self.b8(np.where(oks[i], refs[i], -3))]))
         return out.double(), qual
 
-    def refine(self, fit, uv0, rounds=6, sig=0.35, sig_net=4.0, inner=4, log=print, match=0.5, reach=8.0, outline=None, quiet=None):
+    def refine(self, fit, uv0, rounds=6, sig=0.35, sig_net=4.0, inner=4, log=print, match=0.5, reach=8.0, outline=None, quiet=None, tune=None):
         """Alternate: measure flows at the current head, solve everything for them. outline: a function of the fit that
         gives the outline evidence at the current head, measured anew each round. quiet: vertices the flow says nothing
         about. The flow compares a view with the others laid out by the current head, so a feature the head has in the
-        wrong place still looks consistent: where something else knows the feature (the lids), the flow must not hold it."""
+        wrong place still looks consistent: where something else knows the feature (the lids), the flow must not hold it.
+        tune(fit, px): called each round with how far the pictures are from each other."""
+        if fit.N < 2: return fit                              # views are matched with each other: one alone says nothing
         for k in range(rounds):
             d, ql = self.flows(fit)
             _, _, _, _, q = fit.project(slice(0, fit.N), self.m.neutral(fit.b, fit.D))
             good = (ql > match) & (d.norm(dim=2) < reach)
             if quiet is not None: good = good & ~quiet
             fit.uv = torch.where(good[..., None], q + d, uv0)
+            if tune is not None: tune(fit, float(d.norm(dim=2)[good].median()) if good.any() else 9.0)
             fit.sg = torch.where(good, sig / ql.clamp(0.5, 1).double() ** 2, torch.full_like(fit.sg, sig_net))
             if outline is not None: fit.line = outline(fit)
             for _ in range(inner): c, mv = fit.step(1e-3)

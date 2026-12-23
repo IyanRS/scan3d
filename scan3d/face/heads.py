@@ -9,6 +9,15 @@ from ..facefit import Fit, Model, Pixels
 from .common import MP, WORK, T64
 
 
+FIRM = 1000.                                         # a lens held to about 3%: the network's landings alone cannot tell it
+
+
+def free_head(n=None):
+    """The head model with all its shape unknowns; n: as many as a saved solve has (older ones lack the fine ones)."""
+    M = Model(MP).add_modes(150)
+    return M if n == M.S.shape[2] else M.add_face_modes()
+
+
 class Crops:
     """Head crops with where the network says each vertex lands (uv), and which shots may be used for what."""
 
@@ -35,13 +44,15 @@ class Crops:
     def pictures(self, s):
         return [cv2.imread(str(self.sub / "head" / "rdf" / "crops512" / self.names[i])) for i in s]
 
-    def fit(self, M, s, **k):
-        return Fit(M, self.uv[s], np.full(self.uv[s].shape[:2], 1.5), self.pp[s], 256 / np.tan(np.radians(8.0) / 2),
-            W_focal=1.0, **k)
+    def fit(self, M, s, lens=8., hold=1., **k):
+        """lens: first guess, degrees across the crop. hold: how firmly every shot keeps to it."""
+        return Fit(M, self.uv[s], np.full(self.uv[s].shape[:2], 1.5), self.pp[s], 256 / np.tan(np.radians(lens) / 2),
+            W_focal=hold, **k)
 
-    def solved(self, name, M):
+    def solved(self, name):
         """The saved solve, exactly as it ended, and which shots it used."""
         z = np.load(self.H / f"{name}.npz")
+        M = free_head(len(z["b"]))
         pos = {n: i for i, n in enumerate(self.names)}
         s = np.array([pos[str(n)] for n in z["names"]])
         assert not self.held[s].any(), "the solve used shots that are kept for judging"
@@ -56,7 +67,9 @@ class Crops:
         """The finished shape posed in the shots it never saw: only pose, lens and expression move."""
         X = np.load(self.H / f"{name}.npz")["neutral"].astype(float)
         s = np.flatnonzero(self.held)
-        F = self.fit(M, s, D=X - M.v.cpu().numpy(), W_shape=1e13).run(40)
+        lens = float(np.median(np.load(self.H / f"{name}.npz")["fov"]))
+        F = self.fit(M, s, lens, FIRM, D=X - M.v.cpu().numpy(), W_shape=1e13).run(40)
+        F.W["focal"] = 1.
         Pixels(M, self.pictures(s), masks=self.mask[s]).refine(F, F.uv.clone(), 3, log=lambda x: None)
         return F, s
 
@@ -66,7 +79,7 @@ def save_states(sub, name):
     c = Crops(sub)
     n = lambda x: x.detach().cpu().numpy()
     for tag in ("held", "fit"):
-        F, s = c.posed_only(name, Model(MP)) if tag == "held" else c.solved(name, Model(MP).add_modes(150))
+        F, s = c.posed_only(name, Model(MP)) if tag == "held" else c.solved(name)
         P = F.project(slice(0, F.N), F.m.neutral(F.b, F.D))[0]
         np.savez(c.H / f"eyestate_{tag}.npz", P=n(P).astype(np.float32), R=n(F.R), t=n(F.t), f=np.exp(n(F.lf)).ravel(),
             pp=c.pp[s], names=c.names[s], X=n(F.m.neutral(F.b, F.D)), e=n(F.e), jaw=n(F.jaw), uv=c.uv[s],

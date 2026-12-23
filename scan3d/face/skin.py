@@ -20,7 +20,6 @@ RES = 1024                                           # size of the pictures in w
 def lids_moved(sub, F):
     """The posed heads with their lids moved, in the camera, in the picture and in head space, and which points are lid."""
     s_ = State(sub, "fit")
-    assert np.abs(s_.R - F.R.cpu().numpy()).max() < 1e-9, "the saved poses are of other shots"
     r_ = Rig(s_.X)
     P2 = r_.move(s_.P, lids_of(s_))
     C2 = s_.cam(P2)
@@ -231,8 +230,11 @@ def bake(S, FL=None, T=2048, final=True, power=5):
 def setup(sub, name):
     """Where every point of the head lands in every fitted shot, with the corrected lids and lips."""
     d = Crops(sub)
-    M = Model(MP).add_modes(150)
-    F, s = d.solved(name, M)
+    F, s = d.solved(name)
+    M = F.m
+    z = np.load(d.H / "eyestate_fit.npz")
+    assert np.array_equal(z["names"].astype(str), d.names[s]), "the saved poses are of other shots"
+    F.R, F.t = T64(z["R"]), T64(z["t"])              # some were put right since
     P = Pixels(M, d.pictures(s), masks=d.mask[s])
     d_, q_ = P.flows(F)
     _, _, _, C0, q0 = F.project(slice(0, F.N), M.neutral(F.b, F.D))
@@ -335,7 +337,9 @@ def realign(S, FL, mean, seen, Sh):
 
 
 def inner_lip_colour(m):
-    """The strip of lip that faces into the mouth is never seen cleanly (teeth, a microphone): it gets the lower lip's own colour."""
+    """The strip of lip that faces into the mouth is never seen cleanly (teeth, a microphone): it gets the lower lip's own colour.
+    Where the lips touch they lie in deep shade, and divided by the little light there the skin comes out glaring: no part of
+    the rim may be lighter than the open lip. Only the broad glow is taken away: the lines of the lips stay."""
     M = Model(MP)
     F = F0[(F0 < 3931).all(1)]
     ring = np.full(len(M.v), 99)
@@ -348,12 +352,16 @@ def inner_lip_colour(m):
     uv = torch.cat([M.uv * 2 - 1, torch.zeros_like(M.uv[:, :1]), torch.ones_like(M.uv[:, :1])], 1)[None].contiguous()
     r, _ = dr.rasterize(gl(), uv, M.uvf[keep].contiguous(), (T, T))
     low = (M.wj.cpu().numpy() > .5).astype(float)
-    o, _ = dr.interpolate(cu(np.c_[np.interp(ring, [0, 2, 4], [1, 1, 0]), ring, low])[None].contiguous(), r,
+    o, _ = dr.interpolate(cu(np.c_[np.interp(ring, [0, 2.6, 3.6], [1, 1, 0]), ring, low])[None].contiguous(), r,
         M.faces.int()[keep].contiguous())
     o, on, L = o[0].cpu().numpy(), (r[0, ..., 3] > 0).cpu().numpy(), m["log"].astype(np.float32)
-    lip = on & (o[..., 1] > 3.5) & (o[..., 1] < 5.5) & (o[..., 2] > .8)
+    lip = on & (o[..., 1] > 5) & (o[..., 1] < 7.5) & (o[..., 2] > .8)
+    own = np.median(L[lip], 0)
+    m_, s_ = (on & (o[..., 1] > 2.6)).astype(np.float32), T / 340
+    wide = cv2.GaussianBlur(L.mean(2) * m_, (0, 0), s_) / np.maximum(cv2.GaussianBlur(m_, (0, 0), s_), 1e-3)
+    over = np.maximum(wide - own.mean() - .1, 0) * np.interp(o[..., 1], [6.5, 8], [1, 0]) * on
     w = (o[..., 0] * on)[..., None]
-    return dict(m, log=(L * (1 - w) + (np.median(L[lip], 0) - .15) * w).astype(np.float16))
+    return dict(m, log=((L - over[..., None]) * (1 - w) + (own - .3) * w).astype(np.float16))
 
 
 def bake_skin(sub, name, tag, rounds=3):

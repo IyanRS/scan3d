@@ -10,10 +10,11 @@ from types import SimpleNamespace
 import numpy as np
 import nvdiffrast.torch as dr
 import torch
+from scipy.spatial import cKDTree
 
 from face_made_up import EPS, MP, T32, T64, Model, check, done, gl, heads, write_picture
-from scan3d.face.common import enc
-from scan3d.face.skin import bake, blur, clip_of, flow_one, realign
+from scan3d.face.common import F0, LOOP, enc
+from scan3d.face.skin import bake, blur, clip_of, flow_one, inner_lip_colour, realign
 from scan3d.face.shade import Blockers, sphere
 from scan3d.facefit import normals
 
@@ -99,4 +100,24 @@ u, w = T32(out["log"].astype(np.float32)).permute(2, 0, 1), T32(out["seen"]) > 0
 k = lambda v: blur(v * w, 30.)[:, w] / blur(w[None].float(), 30.)[:, w]
 e = k(u) - k(skin)
 check("slow colour left over from the light, log", float((e - e.median(1, keepdim=True).values).abs().median()), .06)
+
+# 3. a glaring rim, as closed lips leave it, goes; the lines of the lips stay
+M, T = Model(MP), 1024
+f, ring = F0[(F0 < 3931).all(1)], np.full(5023, 99)
+ring[LOOP] = 0
+for k in range(1, 9):
+    v = np.unique(f[(ring[f] == k - 1).any(1)])
+    ring[v[ring[v] == 99]] = k
+at = np.zeros(5023, int)
+at[F0.ravel()] = M.uvf.cpu().numpy().ravel()
+px = lambda *k: M.uv.cpu().numpy()[at[np.isin(ring, k)]] * T
+yx = np.stack(np.mgrid[:T, :T], 2) + .5
+near = lambda *k: cKDTree(px(*k)).query(yx[..., ::-1].reshape(-1, 2))[0].reshape(T, T)
+lines = .1 * np.sin(yx[..., 1] * 1.6)
+glow = 1.3 * np.exp(-(near(3) / 5) ** 2)
+u = inner_lip_colour(dict(log=np.repeat((lines + glow - 1.5)[..., None], 3, 2).astype(np.float16)))["log"][..., 0].astype(float)
+k = (near(5) < 4) & (near(3) > 4)
+check("glare on the open lip, before", float(glow[k].max()), .3, least=True)
+check("glare left on the rim and the open lip, log", float(np.median(u[near(3, 4) < 4]) + 1.5), .2)
+check("lines of the open lip kept", float(np.corrcoef(u[k], lines[k])[0, 1]), .85, least=True)
 done("faceskin")

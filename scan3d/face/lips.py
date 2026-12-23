@@ -326,7 +326,7 @@ def fit_lips(sub):
     """Corrects jaw and expression in eyestate_fit.npz and eyestate_held.npz."""
     M = Model(MP)
     for tag in ("fit", "held"):
-        st = State(sub, tag)
+        st = State(sub, tag, brows=False)            # its heads are saved again
         f = st.H / f"eyestate_{tag}.npz"
         E = dict(np.load(f))
         print(tag)
