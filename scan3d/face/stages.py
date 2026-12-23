@@ -20,6 +20,8 @@ skin     all of the above                       skin_<fit><tag>.npz         skin
 colours  skin, eyegaze, teethfit                eyecolour, mouthcolour,     look of eyes, lids and mouth; lids and gaze refined,
                                                                             the fold of the upper lids;
                                                 lamps_{fit,held}            lamps mirrored in the eyes
+hair     skin, eyestate, crop_soft              groom.npz                   hair, brows, moustache and beard as strands; skin
+                                                                            map without them
 score                                                                       comparison with unseen photos
 
 "fit" shots are used to build, "held" shots only to judge.
@@ -29,7 +31,8 @@ import time
 
 from .common import WORK
 
-ORDER = ("crops", "network", "marks", "masks", "fit", "poses", "lids", "gaze", "lips", "mouth", "teeth", "skin", "colours", "score")
+ORDER = ("crops", "network", "marks", "masks", "fit", "poses", "lids", "gaze", "lips", "mouth", "teeth", "skin", "colours", "hair",
+    "score")
 
 
 def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
@@ -51,10 +54,11 @@ def run(sub, fit="face", first=None, last="score", tag="", lower_edges=None):
         at("judge").skin_score(sub, fit, [tag])
         at("judge").mouth_score(sub, fit, tag)
         at("judge").mouth_brightness(sub, fit, tag)
+        at("groom").hair_score(sub, fit, tag)
     do = dict(poses=lambda: at("heads").save_states(sub, fit), lids=lids, gaze=lambda: at("gaze").fit_gaze(sub),
         lips=lambda: at("lips").fit_lips(sub), mouth=lambda: at("mouth_place").place_mouth(sub),
         teeth=lambda: at("teeth_fit").fit_teeth(sub, lower_edges), skin=lambda: at("skin").bake_skin(sub, fit, tag),
-        colours=colours, score=score)
+        colours=colours, hair=lambda: at("groom").make(sub, fit, tag), score=score)
     given = at("inputs").STAGES
     do.update({k: (lambda f=f: f(sub)) for k, f in given.items()}, fit=lambda: given["fit"](sub, fit))
     for name in ORDER[ORDER.index(first):ORDER.index(last) + 1]:

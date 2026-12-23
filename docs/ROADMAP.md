@@ -415,7 +415,13 @@ itself is not in this repository (its record lists no licence).
   about 4000 K or cooler than about 10000 K; between those, warmer light and darker
   skin look alike, and the white reference decides.
 
-### Hair, as a separate pass (planned)
+### Hair, as a separate pass (first version built)
+
+**Built** (`scan3d/face/groom.py`, stage `hair`): where hair grows, how high it lies, its
+direction, waviness, colour and lightness are measured on the close-ups and grown as strands;
+eyebrows, moustache and beard are found in the skin map, which gets plain skin instead.
+What no photo shows is carried on from beside it. Stubble stays paint. Not yet: lashes,
+body hair, curls, `groom.json`, export. The plan below is the full version.
 
 Goal: a deterministic description of every hair region (scalp, eyebrows, lashes,
 moustache and beard, body hair) that Blender can rebuild, measured from the footage
