@@ -7,7 +7,7 @@ import torch
 from scipy.ndimage import distance_transform_edt
 
 from ..facefit import Model, Pixels, expm, normals
-from . import eyelook, glint, lids
+from . import eyelook, fold, glint, lids
 from . import teeth_shape as ts
 from .common import (BALL, EPS, F0, KP_LO, KP_UP, MP, State, T64, cu, enc, gl, label_in, lids_of, lin, photo)
 from .gaze import axis, clear, clearest
@@ -53,6 +53,8 @@ class Painter:
         z = np.load(f) if f.exists() else {}
         self.seen = {e: z["ok" + e].all(1) if "ok" + e in z else np.zeros(s.N, bool) for e in "LR"}
         self.set_lids(lids_of(s) if lids else None)
+        # how the lid's fold lies, see fold.place
+        self.slip = {e: z["fold" + e] if "fold" + e in z else np.zeros((s.N, 3)) for e in "LR"}
         self.tex = cu(np.load(s.H / f"skin_{fit}{skin}.npz")["log"] if fit else np.zeros((8, 8, 3)))[None].contiguous()
         eye = (M.faces >= 3931).all(1)
         keep = M.use[M.faces].all(1) | eye
@@ -76,6 +78,8 @@ class Painter:
         self.lids = c
         gap = lambda e: (lambda u, l: (u - l)[:, 0] * 13.3)(*self.rig.lines(e, c[e], np.zeros(1)))
         self.shut = None if c is None else np.stack([(gap(e) < self.rig.closed) & self.seen[e] for e in "LR"], 1)
+        # hardly open: with no iris to be seen it is most likely shut, and its lids have to be looked at
+        self.narrow = None if c is None else np.stack([(gap(e) < self.rig.closed + 3) & self.seen[e] for e in "LR"], 1)
         self.P2 = self.s.P if c is None else self.rig.move(self.s.P, c)
         self.C2 = self.s.cam(self.P2)
         self.nr = normals(torch.tensor(self.P2, device="cuda"), self.M.faces).float()
@@ -208,6 +212,8 @@ class Painter:
             nf = torch.where(socket[:, None], -n[on], n[on])
             sh[on] = torch.where((away & ~socket)[:, None], -4., sun[0].shade(at, nf, sun[1])).to(t.dtype)
             sh[ey] = self.on_eyes(i, sh[ey], sun).to(t.dtype)
+            for e in "LR" if self.look else "":
+                fold.lay(self, i, e, box, N, t, sh, n, on, ey, sun)
         x = ((t + sh).exp() - EPS).clamp_min(1e-4)
         for e, g in spots:
             k = torch.tensor(eyelook.paint(self, i, e, box, N, x, sh, on, ey, self.look), device="cuda")
@@ -441,7 +447,7 @@ def learn_eyes(sub, fit, skin):
         ok = clear(s, p.conf, p.eyes, .5) | (tag == "held")      # a rough gaze will do: it is found again here
         ok[clearest(p.conf, p.eyes)] = True
         use = [(i, e) for i in range(s.N) for j, e in enumerate("LR") if s.face(e)[i] > .45
-            and (ok[i] and p.eyes[i, j] or p.shut[i, j])]
+            and (ok[i] and p.eyes[i, j] or p.shut[i, j] or p.narrow[i, j] and not p.eyes[i, j])]
         if not use:
             print(f"{tag}: no eye shows well enough to learn from")
             look = look or eyelook.start()
@@ -461,6 +467,12 @@ def learn_eyes(sub, fit, skin):
         for f, v in ((f"eyelids_{tag}.npz", dict(L2=c["L"], R2=c["R"])), (f"eyegaze_{tag}.npz", dict(gaze2=p.gaze))):
             z = dict(np.load(s.H / f))
             np.savez(s.H / f, **{**z, **v})
+    np.savez(s.H / "eyecolour.npz", **look, size=size)
+    for tag in ("fit", "held"):
+        p = Painter(sub, tag, fit, skin)
+        look, slip = fold.learn(p, look, tag, free=tag == "fit")
+        f = s.H / f"eyelids_{tag}.npz"
+        np.savez(f, **{**dict(np.load(f)), **{"fold" + e: v for e, v in slip.items()}})
     v = np.exp(look["rad"])
     print("colours, linear RGB: pupil", v[0].round(3), "iris", v[4].round(3), "white", v[8].round(3))
     np.savez(s.H / "eyecolour.npz", **look, size=size)

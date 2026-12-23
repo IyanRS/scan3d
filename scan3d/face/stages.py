@@ -17,7 +17,8 @@ lips     eyestate, crop_soft                    eyestate, mouthlabels_*     mout
 mouth    eyestate                               mouthfit.npz                average teeth in place
 teeth    mouthfit                               teethfit.npz                his or her own teeth
 skin     all of the above                       skin_<fit><tag>.npz         skin map
-colours  skin, eyegaze, teethfit                eyecolour, mouthcolour,     look of eyes, lids and mouth; lids and gaze refined;
+colours  skin, eyegaze, teethfit                eyecolour, mouthcolour,     look of eyes, lids and mouth; lids and gaze refined,
+                                                                            the fold of the upper lids;
                                                 lamps_{fit,held}            lamps mirrored in the eyes
 score                                                                       comparison with unseen photos
 
