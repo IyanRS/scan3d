@@ -151,7 +151,7 @@ class Strips(eyelook.Grid):
             j = (r[1] > eyelook.RIM) & m.ravel()[r[0]] & (r[0] < W * Hh)
             ix = torch.tensor(r[0][j], device="cuda")
             y, x = np.divmod(r[0][j], W)
-            low = np.clip((eyelook.REACH - r[1]) / 4, 0, 1) * np.clip((1.35 - np.abs(r[2])) / .35, 0, 1)
+            low = np.clip((eyelook.REACH - r[1]) / 4, 0, 1) * np.clip((eyelook.LIDS[-1] + .1 - np.abs(r[2])) / .3, 0, 1)
             for f, v in zip(D, (np.stack([np.full(len(y), a), y, x]), r[4][j], r[1][j], r[2][j], r[3][j],
                     t.reshape(-1, 3)[ix].cpu().numpy(), smooth[torch.tensor(j, device="cuda")].cpu().numpy(), low[j],
                     x / W * 2 - 1, y / Hh * 2 - 1)):
@@ -248,6 +248,7 @@ def fit(P, look, free=True, steps=300, eff=400., say=""):
     opt = torch.optim.Adam([dict(params=a, lr=b) for a, b in groups])
     still = torch.zeros(n, 2, device="cuda")
     photo = P.seen(still)
+    band = cu(np.stack([P.p.band[i, "LR".index(e), 0] for i, e in P.use]))[o]
     d2 = lambda t, a: t.diff(dim=a).diff(dim=a).pow(2).sum()
     # a line may be thin, but there are no ripples beside it
     STIFF = cu(np.where(np.abs(ACROSS[1:-1]) < .5, 1., 10.))
@@ -258,7 +259,7 @@ def fit(P, look, free=True, steps=300, eff=400., say=""):
             g["lr"] = lr * min(1, 2 * (1 - it / steps))
         d = P.away - place(where[P.eye[o]], slip[o], slide, P.along, P.opening)
         a, b = shown(P.fine, P.smooth, P.lit, P.w, d, table(tab, d, P.along, P.opening) * P.roll[o, None])
-        x = a + b + eyelook.read3(upper, P.away, P.along, P.opening) * P.low[:, None] \
+        x = a + b + eyelook.banded(upper, P.away, P.along, P.opening, band) * P.low[:, None] \
             + tone[o] + (lean[o, 0] * P.x + lean[o, 1] * P.y)[:, None]
         x = P.as_blurred(x, (P.blur0 * soften.exp()).clamp(.1, 1.))
         data = P.mean(torch.log1p(((x - photo) / .2).pow(2)).mean(1))

@@ -132,19 +132,20 @@ The code lives in `scan3d/`: `observe.py` (perception), `identity.py`, `body_mod
 
 Work in progress, not yet part of `update`:
 - **Head**: `facefit.py` solves one head shape from many views, with `silhouette.py` (outlines) and `eyes.py` (eyelids) as evidence. `head.py`, `dense.py` and `head_shape.py` are earlier approaches to the same problem.
-- **Face**: `face/` goes from the videos to a finished head: sharp close-ups, the head's shape from many of them at once, eyelids and gaze per shot, how eyes and lids look (`face/eyelook.py`), the fold of the upper lids (`face/fold.py`), the lamps mirrored in the eyes (`face/glint.py`), lips opened as seen, eyebrows raised or drawn down as in each shot (`face/brows.py`), lines that come and go with the face, across the forehead or between the brows (`face/creases.py`), the person's own teeth (width, gaps, turn and shape of each) and a skin map made from pictures lined up on the skin, with light taken out that the head itself can block (`face/shade.py`). Head hair, eyebrows, moustache and beard become separate strands, with clean skin under them (`face/groom.py`). All is drawn on a finer mesh that rounds the model's own without moving its points (`face/fine.py`). Nothing in it is set for one person; the one thing still read by eye is the edges of the lower front teeth (`--lower-edges`, optional). Whole moments of the video are kept out and only used to judge the result. `face/stages.py` lists the steps and files. To run it after `add`:
+- **Face**: `face/` goes from the videos to a finished head: sharp close-ups, the head's shape from many of them at once, eyelids and gaze per shot, how eyes and lids look (`face/eyelook.py`), the fold of the upper lids (`face/fold.py`), the lamps mirrored in the eyes (`face/glint.py`), the expression of every shot, from its lips and brows, or if asked for (`--gnm-expressions`) as Google's GNM finds it, on this person's own head shape (`face/moves.py`; nearer at the mouth, so far worse about the eyes), lines that come and go with the face, across the forehead or between the brows (`face/creases.py`), the person's own teeth (width, gaps, turn and shape of each) and a skin map made from pictures lined up on the skin, with light taken out that the head itself can block (`face/shade.py`). Head hair, eyebrows, moustache and beard become separate strands, with clean skin under them (`face/groom.py`). The shape is solved on FLAME; all is drawn on GNM's finer mesh laid over it (`face/gnm.py`, `face/fine.py`), about 18,700 triangles for face and scalp instead of 7,200. Nothing in it is set for one person; the one thing still read by eye is the edges of the lower front teeth (`--lower-edges`, optional). Whole moments of the video are kept out and only used to judge the result. `face/stages.py` lists the steps and files. To run it after `add`:
 
   ```powershell
   .\.venv\Scripts\python.exe -m scan3d sapiens alex        # segmentation, keypoints and depth maps
   .\.venv\Scripts\python.exe -m scan3d.face.flame          # once: the head model, from your own FLAME file
+  .\.venv\Scripts\python.exe -m scan3d.face.gnm            # once: GNM's mesh laid on it
   .\.venv\Scripts\python.exe -m scan3d face alex
   ```
 
-  It needs two things you get yourself: FLAME 2023 (flame.is.tue.mpg.de, free registration, non-commercial) as `models/flame/flame2023.pkl`, and RealDenseFace (github.com/LinzhouLi/RealDenseFace, MIT) in `third_party/RealDenseFace` with its weights in `models/realdenseface/weights`.
+  It needs three things you get yourself: FLAME 2023 (flame.is.tue.mpg.de, free registration, non-commercial) as `models/flame/flame2023.pkl`, and RealDenseFace (github.com/LinzhouLi/RealDenseFace, MIT) in `third_party/RealDenseFace` with its weights in `models/realdenseface/weights`; and the head model of GNM (github.com/google/GNM, Apache-2.0), `v4_0/gnm_head.npz`, in `models/gnm/cache`. Only `--gnm-expressions` needs more of it: `third_party/GNM`, installed with its prediction parts in a Python 3.12 environment of its own, `models/gnm/env` (or set `SCAN3D_GNM_PYTHON`); it fetches its files into `models/gnm/cache` when `GNM_CACHE_DIR` points there.
 - **Body under the clothes**: `underbody.py`, with `bake.py` and `skinfill.py` for its skin and `glb.py` to write it as glTF.
 - `degrade.py` spoils clean pictures in known ways (light, lens, blur, noise, compression) to test the above against a known truth.
 
-See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model; `headfit`, `pose`, `lids`, `brows`, `gaze`, `eyelook`, `glint`, `lips`, `teeth`, `shade`, `faceskin` and `facepaint` need the FLAME file and nvdiffrast).
+See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/REDESIGN.md](docs/REDESIGN.md). Each `tests/*_term.py` checks one part on made-up data with known answers, without footage (the `glb`, `hand`, `skinfill` and `underbody` ones need the SMPL-X model; `headfit`, `pose`, `fine`, `moves`, `lids`, `brows`, `gaze`, `eyelook`, `glint`, `lips`, `teeth`, `shade`, `faceskin` and `facepaint` need the FLAME file and nvdiffrast, those of the face also GNM's mesh). `tests/without_card.py` runs any of them on the processor, slowly.
 
 ## Test without SMPL-X or videos
 
@@ -165,6 +166,7 @@ This builds a stand-in capsule body and renders synthetic observations of it (wi
 - Not included in this repository: third-party code (`third_party/`), model weights (`models/`), the SMPL-X body model and any footage or data of a person (`subjects/`). Get each from its source under its own licence:
   - SMPL-X (smpl-x.is.tue.mpg.de) is for non-commercial research use only.
   - FLAME (flame.is.tue.mpg.de), used by the head fit, is for non-commercial research use only.
+  - GNM (github.com/google/GNM), used for the face's mesh and expressions, is Apache-2.0, code and weights.
   - Multi-HMR (github.com/naver/multi-hmr, into `third_party/multi-hmr`) is under NAVER's non-commercial licence.
   - DINOv2 code (github.com/facebookresearch/dinov2, into `third_party/dinov2`) is Apache-2.0.
   - Sapiens 2 weights are under Meta's Sapiens licence, which forbids deepfakes and identification/re-identification uses.

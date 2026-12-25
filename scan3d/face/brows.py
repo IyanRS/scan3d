@@ -1,6 +1,7 @@
 """Eyebrows that go up, down and together as in each shot. The solve leaves them where the average face has them, up to 5 mm off when
 somebody frowns. The skin about the eyes is laid out flat for every shot, all shots are lined up on one shared picture that gets
-sharper as they do, and what each had to be moved by is how its brows moved. Needs dark brows no more than any other marking there.
+sharper as they do, and what each had to be moved by is how its brows moved. Needs dark brows no more than any other marking there. Brow
+landmarks are no help: in sharp photos they hardly follow a brow, and leave it where most faces have it.
 
 Also here: poses the network got plainly wrong, put right from landmarks on parts of the head that do not move."""
 import cv2
@@ -18,10 +19,9 @@ from .common import BALL, CURVE, EPS, F0, State, cu, gl, lin
 STEP = .5                                            # mm per pixel of the flat picture of the eye region, seen from the front
 XS, YS = np.arange(-66, 66.1, STEP), np.arange(36, -8.1, -STEP)
 USUAL = np.array([4., 2., 1.5, .7, 1.5, 1.])         # mm that brows usually go: up (all, tilt, arch, S), outwards (all, stretch)
-BROW = np.arange(79, 96)                             # landmarks of both
+APART, ALIKE = 3., 10.                               # mm that both may differ by, beyond which one was misread; mm2 that speak for alike
+CLEAR = .75                                          # likeness from which a brow tells of the other
 SURE = .6                                            # likeness to the shared picture below which nothing was found
-MARKS, STRAY = .5, 1.5                               # what landmarks count beside likeness, and mm that they stray
-CLEAR = .81, .93                                     # likeness found without them up to which they count fully, and from which hardly
 WRONG = 6.                                           # mm that landmarks are off in a pose that is a mistake, not just imprecise
 
 
@@ -77,7 +77,7 @@ def flat(p):
     is seen (N,H,W)."""
     s, sample = p.s, torch.nn.functional.grid_sample
     F = p.fc[~p.isey].contiguous()
-    q = fine.points(cu((s.X - between_eyes(s.X)) * 1e3))
+    q = cu((fine.rest(s.X) - between_eyes(s.X)) * 1e3)
     H, W = len(YS), len(XS)
     u = torch.stack([(q[:, 0] - XS[0] + STEP / 2) / (W * STEP) * 2 - 1, (YS[0] + STEP / 2 - q[:, 1]) / (H * STEP) * 2 - 1,
         -q[:, 2] / 300, torch.ones(len(q), device="cuda")], 1)
@@ -131,16 +131,8 @@ class Side:
         v, t = v - c(v)[:, None, None], T - c(T.expand_as(v))[:, None, None]
         return c(v * t) / (c(v * v) * c(t * t)).clamp_min(1e-6).sqrt()
 
-    def off(self, a, marks):
-        """How far off, on average (log), brows a leave the landmarks: marks (at (k,2), moved by (N,k,2), weight (N,k))."""
-        at, by, w = marks
-        dx, dy = moved(a.T[:, :, None], self.side, at[:, 0], at[:, 1])
-        d = ((torch.stack([dx, dy], 2) - by) / STRAY).pow(2).sum(2)
-        return (torch.log1p(d) * w).sum(1) / at.shape[0]
-
-    def find(self, f, M, T, a, mm, jumps=(0.,), steps=40, marks=None):
-        """Settings a (N,6) that make pictures f most like T, both blurred by mm, tried from each jump up or down; and the likeness.
-        Where a brow is a smear, the shadow under it looks more like one: landmarks hold it."""
+    def find(self, f, M, T, a, mm, jumps=(0.,), steps=40):
+        """Settings a (N,6) that make pictures f most like T, both blurred by mm, tried from each jump up or down; and the likeness."""
         fb, Tb, sd = smooth(f, M, mm), smooth(T[None], torch.ones_like(T)[None], mm), cu(USUAL)
         best = None
         for z in jumps:
@@ -148,7 +140,7 @@ class Side:
             x[:, 0] += z
             x.requires_grad_(True)
             o = torch.optim.Adam([x], lr=.3)
-            cost = lambda r: 1 - r + .02 * ((x / sd) ** 2).sum(1) + (0 if marks is None else MARKS * self.off(x, marks))
+            cost = lambda r: 1 - r + .02 * ((x / sd) ** 2).sum(1)
             for _ in range(steps):
                 o.zero_grad()
                 cost(self.like(fb, M, Tb, x)).sum().backward()
@@ -159,17 +151,12 @@ class Side:
             best = new if best is None else torch.where((new[:, 0] < best[:, 0])[:, None], new, best)
         return best[:, 2:], best[:, 1]
 
-    def doubted(self, r, marks):
-        """The landmarks marks, counting less for shots whose brow is found clearly: likeness r (N,)."""
-        return marks and (*marks[:2], marks[2] * ((CLEAR[1] - r) / (CLEAR[1] - CLEAR[0])).clamp(.05, 1)[:, None])
-
-    def share(self, f, M, marks=None):
+    def share(self, f, M):
         """The shared picture of all shots, and how each has its brow."""
         T = (f * M).sum(0) / M.sum(0).clamp_min(1e-3)
-        a, m0 = torch.zeros(len(f), 6, device="cuda"), marks
+        a = torch.zeros(len(f), 6, device="cuda")
         for k, mm in enumerate((2.5, 2., 1.5, 1.2, 1., .8)):
-            a, r = self.find(f, M, T, a, mm, (0., -5., -2.5, 2.5) if k < 3 else (0.,), marks=m0)
-            m0 = self.doubted(self.find(f, M, T, a, mm)[1], marks)
+            a, r = self.find(f, M, T, a, mm, (0., -5., -2.5, 2.5) if k < 3 else (0.,))
             w = r.clamp_min(0) ** 2
             a = a - (a * w[:, None]).sum(0) / w.sum().clamp_min(1e-6)            # at rest is where they usually are
             v, m = self.warp(f, a), self.warp(M, a) * w[:, None, None]
@@ -177,15 +164,28 @@ class Side:
             for _ in range(3):
                 q = m / (1 + ((v - T) / .2) ** 2)
                 T = (v * q).sum(0) / q.sum(0).clamp_min(1e-3)
-        return T, *self.find(f, M, T, a, .8, marks=m0)
+        return T, *self.find(f, M, T, a, .8)
 
-    def pose(self, f, M, T, marks=None):
-        for m in (None, marks) if marks else (None,):
-            a = torch.zeros(len(f), 6, device="cuda")
-            m = m and self.doubted(r, m)
-            for mm, jumps in ((2.5, (0., -5., -2.5, 2.5)), (1.5, (0., -2.5, 2.5)), (.8, (0.,))):
-                a, r = self.find(f, M, T, a, mm, jumps, marks=m)
+    def pose(self, f, M, T):
+        a = torch.zeros(len(f), 6, device="cuda")
+        for mm, jumps in ((2.5, (0., -5., -2.5, 2.5)), (1.5, (0., -2.5, 2.5)), (.8, (0.,))):
+            a, r = self.find(f, M, T, a, mm, jumps)
         return a, r
+
+
+def together(x, y):
+    """How brows go together, from heights x and y (n,) of the left and the right one in shots that show both: share of one's move that
+    the other makes, and mm that the right one is up when the left one rests. People differ, but few shots tell, some of them wrongly:
+    with nothing to go by, both do the same."""
+    off, k = 0., np.ones(len(x), bool)
+    for _ in range(5):
+        if k.sum() < 3:
+            return 1., 0.
+        off = np.median((y - x)[k])
+        k = np.abs(y - x - off) < APART
+    a, b = x[k] - x[k].mean(), y[k] - y[k].mean()
+    share = (2 * (a * b).sum() + ALIKE) / ((a * a).sum() + (b * b).sum() + ALIKE)
+    return float(np.clip(share, 0, 1)), float(off * k.sum() / (k.sum() + 5))
 
 
 def file(s):
@@ -208,41 +208,33 @@ def of(s):
 def fit_brows(sub):
     """brows_fit.npz and brows_held.npz: how the brows are in every shot. The shared picture comes from the fitted shots only."""
     from .paint import Painter
-    T, slope = {}, 1.
+    T, share, off = {}, 1., 0.
     for tag in ("fit", "held"):
         forget(State(sub, tag))
         p = Painter(sub, tag)
         f, M = flat(p)
-        at, A = places(p, True) if not T else (at, landed(p))
-        usual = np.nanmedian(A, 0) if not T else usual
-        mid = between_eyes(p.s.X)
         a, r = {e: np.zeros((p.s.N, 6)) for e in "LR"}, {e: np.zeros(p.s.N) for e in "LR"}
         for e, side in (("L", 1), ("R", -1)):
             S = Side(side)
             k = S.seen(M)
-            j = np.array([j for j in BROW if (at[j, 0] - mid[0]) * side > 0], int)       # not so if never seen
-            d = (A[:, j] - usual[j]) * 1e3
-            w = np.isfinite(d[..., 0]) * (np.linalg.norm(np.nan_to_num(d), axis=2) < 12) / (1 + (p.s.noise[:, j] * p.s.mm(e)[:, None]) ** 2)
-            marks = lambda k: None if len(j) < 4 else (cu((at[j, :2] - mid[:2]) * 1e3), cu(np.nan_to_num(d[..., :2]))[k], cu(w)[k])
             if k.sum() < 6 and e not in T or not k.any():
                 continue
             if e not in T:
-                T[e], b, q = S.share(f[k], M[k], marks(k))
+                T[e], b, q = S.share(f[k], M[k])
             else:
-                b, q = S.pose(f[k], M[k], T[e], marks(k))
+                b, q = S.pose(f[k], M[k], T[e])
             k = k.cpu().numpy()
             a[e][k], r[e][k] = b.cpu().numpy(), q.cpu().numpy()
         ok = {e: r[e] > SURE for e in "LR"}
-        both = ok["L"] & ok["R"]
-        if tag == "fit" and both.sum() > 8:          # how much the two go up together
-            x, y = a["L"][both, 0], a["R"][both, 0]
-            slope = float(np.clip((x * y).sum() / max((x * x).sum(), (y * y).sum(), 1e-6), 0, 1))
+        if tag == "fit":
+            both = (r["L"] > CLEAR) & (r["R"] > CLEAR)
+            share, off = together(a["L"][both, 0], a["R"][both, 0])
         for e in "LR":
             a[e][~ok[e]] = 0
-        for e, o in ("LR", "RL"):
+        for e, o, d in (("L", "R", -off), ("R", "L", off)):
             k = ~ok[e] & ok[o]
-            a[e][k, 0] = a[o][k, 0] * slope
-        np.savez(file(p.s), names=p.s.names, L=a["L"], R=a["R"], likeL=r["L"], likeR=r["R"], together=slope,
+            a[e][k, 0] = a[o][k, 0] * share + d
+        np.savez(file(p.s), names=p.s.names, L=a["L"], R=a["R"], likeL=r["L"], likeR=r["R"], together=(share, off),
             **{"flat" + e: t.cpu().numpy() for e, t in T.items()})
         v = np.concatenate([a[e][ok[e], 0] for e in "LR"])
         if len(v):
@@ -264,8 +256,8 @@ def landed(p):
     return A
 
 
-def places(p, all=False):
-    """Where each landmark sits on the resting head (n,3), nan if never seen, from the shots of painter p; all: and what landed gives."""
+def places(p):
+    """Where each landmark sits on the resting head (n,3), nan if never seen, from the shots of painter p."""
     s, n, A = p.s, p.s.kp.shape[1], landed(p)
     N = np.stack([v.cpu().numpy() for v in p.nr])
     faces = -(np.einsum("nij,nvj->nvi", s.R, N) * s.C).sum(2) / np.linalg.norm(s.C, axis=2)
@@ -283,7 +275,7 @@ def places(p, all=False):
                 break
             use = see
         out[k] = m
-    return (out, A) if all else out
+    return out
 
 
 def still(X, at):

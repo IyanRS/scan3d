@@ -49,6 +49,22 @@ with tempfile.TemporaryDirectory() as d:
     p.gaze = true + rng.normal(0, np.radians(3), true.shape)
     P = eyelook.Patches(p, use, c0)
     got, c, gz, shift, _ = eyelook.line_up(P, eyelook.start(), free=True)
+    # the same eyes with their photos held where they are: every iris must come to lie where its photo has it
+    turned = cu(np.stack([s.R[i] for i, _ in use]))
+
+    def irises(gz, turn):
+        """mm (n,2) to the right and down of the middle of the eyeball."""
+        P.turn = turn
+        return torch.einsum("nij,nj->ni", turned, P.looks(cu(gz)))[:, :2] * P.r[:, :1] * 1e3
+    found, clear = (cu(v) for v in eyelook.discs(P, c, gz))
+    _, c_, gz_, still, _ = eyelook.line_up(P, got, steps=150, known=got["rad"], still=eyelook.settled(P, c, gz, shift))
+    placed = irises(gz_, P.turn)
+    truth = irises(true[P.shot], torch.zeros_like(P.turn))
+    apart = (placed - truth).norm(dim=1)
+    alone = float((found - truth).norm(dim=1)[clear > .5].median())
+    print(f"{int((clear > .5).sum())} of {len(use)} irises found by themselves, {alone:.2f} mm off; as drawn "
+        f"{float(apart.median()):.2f} mm off, "
+        f"worst tenth {float(apart.quantile(.9)):.2f}; photos moved {np.abs(still).max():.2f}")
     # the eyeball's own colours, with lamps mirrored in every iris, every other photo blurred, and an iris first taken for too small
     I = P.I.exp()
     o, y, x = P.pix
@@ -87,9 +103,11 @@ for t, k in (("iris", 4), ("white", 8)):
 check("size of the iris, share off", abs(size * .92 - 1), .05)
 # a little too much is found, .3 to .5 mm of 1: the inside of a lid hides some of the eye too
 check("landmarks off alike in every eye, share not seen through", np.abs(got["edge"][:, 0] / -ALL[:, 0] - 1).max(), .6)
-mid = lambda t: t[:, 3:6, 1].mean((1, 2))
+mid = lambda t: t[:, 5:8, 1].mean((1, 2))
 check("lash line and fold on the upper lid, log", np.abs(mid(got["upper"]) - mid(look["upper"])).max(), .35)
 low = np.abs(mid(got["lower"]) - mid(look["lower"]))
 check("lower lid from a mm of its edge on, log", low[1:].max(), .2)
 check("its rim, less than a pixel wide in most photos, log", low[0], .5)          # .31 on the head model's own mesh, .42 on the finer one
+check("irises with photos held still, mm off", float(apart.median()), .35)
+check("irises found by themselves, share", float((clear > .5).float().mean()), .5, True)
 done("eyelook")

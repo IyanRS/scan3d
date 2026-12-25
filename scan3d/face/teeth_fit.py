@@ -42,7 +42,7 @@ class Views:
     """Upright close-ups of the teeth at full detail, and where the teeth may be compared (never on the lips)."""
     def __init__(self, sub, tag):
         st = State(sub, tag)
-        E = np.load(st.H / f"eyestate_{tag}.npz")
+        E = st.mouth()
         LAB, _ = labels(st)
         z = np.load(st.H / "mouthfit.npz")
         tn = z["turn_" + tag]
@@ -104,7 +104,7 @@ class Views:
         j = E["jaw"][i].copy()
         j[:, 0] += np.radians(tn[i, 0])
         self.Rj = expm(T64(j)).float()
-        self.J = T32(E["J"])
+        self.J, self.slide = T32(E["J"]), T32(E["slide"][i])
         self.x0 = torch.zeros((len(i), 12), device="cuda")
         self.x0[:, 1] = T32(tn[i, 1])
         self.x0[:, 3] = T32(tn[i, 2])
@@ -123,7 +123,7 @@ class Views:
         k = np.asarray(k)
         kt = torch.tensor(k, device="cuda")
         [setattr(o, n, getattr(self, n)[kt]) for n in ("c", "a", "n", "k", "m", "up", "lum", "R", "t", "f", "pp",
-            "Rj", "x0", "area")]
+            "Rj", "slide", "x0", "area")]
         o.ids, o.im, o.q = self.ids[k], self.im[k], self.q[k]
         o.fr = [self.fr[j] for j in k]
         return o
@@ -166,7 +166,7 @@ class Views:
         self.Tl = self.Rj @ rot(x[:, 9:12])
         u = torch.einsum("nij,vj->nvi", self.Tu, U - pu) + pu + x[:, None, :3] * 1e-3
         l = torch.einsum("nij,vj->nvi", rot(x[:, 9:12]), L - pl) + pl + x[:, None, 6:9] * 1e-3
-        l = torch.einsum("nij,nvj->nvi", self.Rj, l - self.J) + self.J
+        l = torch.einsum("nij,nvj->nvi", self.Rj, l - self.J) + self.J + self.slide[:, None]
         return torch.cat([u, l], 1)
 
     def draw(self, UL, ac, x, sh):

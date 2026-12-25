@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 from .common import BALL, CURVE, EPS, IRIS, KP_UP, State, lids_of, lin
-from .lids import Rig
+from .lids import rig_of, with_lids
 
 IRIS_MM = 5.85                                       # radius of an average iris
 YAW, PIT = np.radians(np.arange(-44, 45, 2.)), np.radians(np.arange(-30, 31, 2.))
@@ -207,8 +207,8 @@ def fit_gaze(sub):
     """eyecal.npz (iris size, eye axes) from the fitted shots, then eyegaze_fit.npz and eyegaze_held.npz."""
     for tag in ("fit", "held"):
         s = State(sub, tag)
-        rig = Rig(s.X)
-        P2 = rig.move(s.P, lids_of(s))
+        rig = rig_of(s)
+        P2 = with_lids(s, rig, lids_of(s))
         if tag == "fit":
             mm, W, apart = calibrate(s, rig, P2)
             np.savez(s.H / "eyecal.npz", mm=mm, W=W, apart=apart)

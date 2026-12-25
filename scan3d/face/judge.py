@@ -8,7 +8,7 @@ from ..facefit import Model, Pixels, normals
 from . import fine
 from .common import EPS, MP, State, T32, gl, label_in, lids_of, lin, number, photo
 from .heads import Crops
-from .lids import Rig
+from .lids import rig_of, with_lids
 from .lips import labels
 from .paint import Mouth
 from .skin import RES, blur, clip_of, flow_one, native
@@ -20,21 +20,22 @@ def skin_score(sub, fit, tags):
     """How much of the detail in unseen photos each skin map has, by size of detail: strength against the photo's, likeness as
     placed, and likeness after a small measured shift."""
     d, st = Crops(sub), State(sub, "held")
-    P2 = Rig(st.X).move(st.P, lids_of(st))
-    C2 = st.cam(P2)
-    q2 = st.pix(C2)
+    P2 = with_lids(st, rig_of(st), lids_of(st))
     M = Model(MP)
     fcs, uvf, uv0 = fine.skin()
-    nr = normals(torch.tensor(P2, device="cuda"), M.faces).float()
     row_ = {str(n): i for i, n in enumerate(d.names)}
     tx = {t: torch.tensor(np.load(d.H / f"skin_{fit}{t}.npz")["log"].astype(np.float32),
         device="cuda")[None].contiguous() for t in tags}
     RR = {t: [] for t in tags}
     lipd = M.v[torch.cat(M.lips)]
-    near = torch.cdist(M.v, lipd).min(1).values.float()
+    near = torch.cdist(T32(fine.rest(M.v.cpu().numpy())), lipd.float()).min(1).values
     for i in range(st.N):
         im, k = native(st.sub, st.names[i])
-        v = fine.points(torch.cat([T32(q2[i]), T32(C2[i, :, 2:]), nr[i], near[:, None]], 1))
+        V = fine.posed(st, i, P2[i])
+        C = st.R[i] @ V.T
+        C = C.T + st.t[i]
+        nr = normals(torch.tensor(V, device="cuda")[None], fcs.long())[0].float()
+        v = torch.cat([T32(st.f[i] * C[:, :2] / C[:, 2:] + st.pp[i]), T32(C[:, 2:]), nr, near[:, None]], 1)
         r_, _ = dr.rasterize(gl(), clip_of(v[:, :2], v[:, 2]), fcs, (RES, RES))
         a, _ = dr.interpolate(v[None, :, 3:].contiguous(), r_, fcs)
         uv, _ = dr.interpolate(uv0[None].contiguous(), r_, uvf)

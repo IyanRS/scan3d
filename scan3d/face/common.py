@@ -112,10 +112,11 @@ CURVE = lid_curves()
 
 class State:
     """The posed head of every shot: tag "fit" for the shots the shape was fitted to, "held" for the ones it never saw.
-    P (N,V,3) points in head space, R, t, f, pp the camera, q (N,V,2) where they land in the 512 crop. brows: with the brows moved as
-    brows.py found them, if it has."""
+    P (N,V,3) points in head space, R, t, f, pp the camera, q (N,V,2) where they land in the 512 crop. V (N,n,3): the points of the mesh
+    that is drawn, if GNM found the expressions (moves.py), else None. brows: with the brows moved as brows.py found them, if it has.
+    moves: as moves.py has the shots, if it was run."""
 
-    def __init__(self, sub, tag, brows=True):
+    def __init__(self, sub, tag, brows=True, moves=True):
         self.sub, self.tag = Path(sub), tag
         self.H = self.sub.joinpath(*WORK)
         z = np.load(self.H / f"eyestate_{tag}.npz")
@@ -126,12 +127,25 @@ class State:
         i = [o[n] for n in self.names]
         self.kp, self.noise = k["kp"][i].astype(float), k["noise"][i].astype(float)
         self.N = len(self.names)
-        if brows:
+        self.V, self.first, f = None, None, self.H / f"moves_{tag}.npz"
+        if moves and f.exists():
+            m = np.load(f)
+            assert np.array_equal(m["names"].astype(str), self.names), f"{f} is of other shots"
+            self.V, self.P, self.R, self.t = (m[k] for k in "VPRt")
+            self.first = {e: m["lids" + e] for e in "LR"}                        # the lids it has them with
+            self.jaw, self.slide = m["jaw"], m["slide"]
+        elif brows:
             from . import brows as b
             a = b.of(self)
             self.P = self.P if a is None else b.move(self.X, self.P, a)
         self.C = self.cam(self.P)
         self.q = self.pix(self.C)
+
+    def mouth(self):
+        """The saved solve of these shots, with the jaw as the posed heads have it: turned by jaw (N,3) about J, then moved by slide."""
+        E = dict(np.load(self.H / f"eyestate_{self.tag}.npz"))
+        E["slide"] = np.zeros((self.N, 3))
+        return E if self.V is None else dict(E, jaw=self.jaw, slide=self.slide, lips_ok=np.ones(self.N, bool))
 
     def cam(self, P):
         return np.einsum("nij,nvj->nvi", self.R, P) + self.t[:, None]

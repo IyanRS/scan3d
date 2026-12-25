@@ -34,7 +34,7 @@ v.t = T32(np.c_[-(R @ mid)[:, :2], f / scale - (R @ mid)[:, 2]])
 v.pp = T32(np.zeros((n, 2)))
 v.c, v.k = T32(np.zeros((n, 2))), T32(np.ones(n))
 v.a, v.n = T32(np.tile([1., 0], (n, 1))), T32(np.tile([0, -1.], (n, 1)))
-v.Rj, v.J = T32(np.tile(turned(0) * [1, -1, -1], (n, 1, 1))), T32([0, -.02, -.02])
+v.Rj, v.J, v.slide = T32(np.tile(turned(0) * [1, -1, -1], (n, 1, 1))), T32([0, -.02, -.02]), torch.zeros((n, 3), device="cuda")
 v.x0, v.gl, v.N = torch.zeros((n, 12), device="cuda"), gl(), N
 F, v.nt, v.ng = ts.faces()
 v.F = torch.tensor(np.concatenate([F, F + v.nt + v.ng]), dtype=torch.int32, device="cuda").contiguous()

@@ -51,7 +51,7 @@ class Unroll:
         nr = torch.stack([an.sin(), 0 * an, an.cos()], 1)[None].expand(len(v.ids), -1, -1)
         if not self.up:
             J = v.J
-            P = torch.einsum("nij,nabj->nabi", v.Rj, P - J) + J
+            P = torch.einsum("nij,nabj->nabi", v.Rj, P - J) + J + v.slide[:, None, None]
             nr = torch.einsum("nij,naj->nai", v.Rj, nr)
         C = torch.einsum("nij,nabj->nabi", v.R, P) + v.t[:, None, None]
         q = v.f[:, None, None, None] * C[..., :2] / C[..., 2:] + v.pp[:, None, None] - v.c[:, None, None]

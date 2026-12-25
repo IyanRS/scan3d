@@ -249,7 +249,7 @@ def cmd_mesh(a):
 def cmd_face(a):
     from .face.stages import run
     edges = [float(x) for x in a.lower_edges.split(",")] if a.lower_edges else None
-    run(subject_dir(a.name), a.fit, a.first, a.last, a.tag, edges)
+    run(subject_dir(a.name), a.fit, a.first, a.last, a.tag, edges, a.gnm_expressions)
 
 
 def cmd_hair(a):
@@ -367,6 +367,8 @@ def main(argv=None):
     s.add_argument("--tag", default="", help="ending for the name of the skin map")
     s.add_argument("--lower-edges", help="seven edges of the lower front teeth in mm from the middle, read off a photo "
                                          "(comma separated; use --lower-edges=-20,...)")
+    s.add_argument("--gnm-expressions", action="store_true",
+                   help="take the expression of every shot from GNM's own fit (needs its Python environment)")
     s.set_defaults(fn=cmd_face)
     s = sub.add_parser("fit"); s.add_argument("name"); fit_args(s); s.set_defaults(fn=cmd_fit)
     s = sub.add_parser("hair"); s.add_argument("name")

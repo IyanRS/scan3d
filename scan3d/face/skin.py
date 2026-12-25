@@ -6,29 +6,33 @@ import cv2
 import numpy as np
 import nvdiffrast.torch as dr
 import torch
+from scipy.ndimage import distance_transform_edt
+from scipy.spatial import cKDTree
 
-from ..facefit import Model, Pixels, normals
+from ..facefit import Pixels, normals
 from . import fine
-from .common import EPS, F0, LOOP, MP, State, T64, cu, enc, gl, lids_of, lin
+from .common import EPS, MP, V0, State, T64, cu, enc, gl, lids_of, lin
 from .heads import Crops
-from .lids import Rig
+from .lids import rig_of, with_lids
 from .shade import Blockers, smoother, solve, sphere
 
 SPLIT = 25.0                                         # map pixels (at 2048): coarser colour is averaged, finer comes from the sharpest shots
+RING = 1.4                                           # mm: width of one ring of lip, counted from the inside of the mouth
 RES = 1024                                           # size of the pictures in which shifts are measured
 
 
 def lids_moved(sub, F):
-    """The posed heads with their lids moved, in the camera, in the picture and in head space, and which points are lid."""
+    """The state of the fitted shots; its heads with their lids moved, in the camera, in the picture and in head space; and which points
+    are lid."""
     s_ = State(sub, "fit")
-    r_ = Rig(s_.X)
-    P2 = r_.move(s_.P, lids_of(s_))
+    r_ = rig_of(s_)
+    P2 = with_lids(s_, r_, lids_of(s_))
     C2 = s_.cam(P2)
     t = T64
     w = np.zeros(P2.shape[1], bool)
     for e in "LR":
         w[r_.e[e]["ids"][(r_.e[e]["wu"] + r_.e[e]["wl"])[r_.e[e]["ids"]] > .15]] = True
-    return t(C2), t(s_.pix(C2)), t(P2), torch.tensor(w, device="cuda")
+    return s_, t(C2), t(s_.pix(C2)), t(P2), torch.tensor(w, device="cuda")
 
 
 def native(sub, name):
@@ -85,7 +89,7 @@ def blur(x, s):
 def bake(S, FL=None, T=2048, final=True, power=5):
     """The skin map at T x T from every shot, S as from setup, FL each shot's measured shifts. Not final: the plain common skin,
     where it was seen, and each shot's light. power: how strongly the sharpest agreeing shot wins the fine detail."""
-    d, M, F, s, q, z, nr, fc, Pp = S
+    d, M, F, s, seen_, Pp = S
     fcs, uvf, uv = fine.skin()
     uv = torch.cat([uv * 2 - 1, torch.zeros_like(uv[:, :1]), torch.ones_like(uv[:, :1])], 1)[None].contiguous()
     rt, _ = dr.rasterize(gl(), uv, uvf, (T, T))
@@ -95,7 +99,7 @@ def bake(S, FL=None, T=2048, final=True, power=5):
     m1 = T // 512                                    # the light is worked out on a map of 512
     for i in range(N):
         im, k = native(d.sub, str(d.names[s[i]]))
-        v = fine.points(torch.cat([q[i], z[i][:, None], fc[i][:, None], Pp[i].float(), nr[i]], 1))
+        v = seen_[i]
         r, _ = dr.rasterize(gl(), clip_of(v[:, :2], v[:, 2]), fcs, (1024, 1024))
         zi, _ = dr.interpolate(v[None, :, 2:3].contiguous(), r, fcs)
         zi = torch.where(r[..., 3:] > 0, zi, torch.full_like(zi, 1e6))
@@ -240,16 +244,24 @@ def setup(sub, name):
     d_, q_ = P.flows(F)
     _, _, _, C0, q0 = F.project(slice(0, F.N), M.neutral(F.b, F.D))
     g = (q_ > .5) & (d_.norm(dim=2) < 8)
-    C, q, Pp, lid = lids_moved(sub, F)
+    s_, C, q, Pp, lid = lids_moved(sub, F)
     mv = (q - q0).norm(dim=2)
     g = g & ~lid[None] & (mv < 1.5)
     m = torch.where(g[..., None], q0 + d_ - q, torch.zeros_like(d_))
     dd = spread(M, m, g)
     print(f"lips and jaw corrected by more than 1.5 px at {float((mv > 1.5).double().mean()):.0%} of points",
         flush=True)
-    nr = normals(Pp, M.faces)
-    fc = -(torch.einsum("nij,nvj->nvi", F.R, nr) * C).sum(2) / C.norm(dim=2)
-    return d, M, F, s, (q + dd).float(), C[..., 2].float(), nr.float(), fc.float(), Pp
+    F.R, F.t = T64(s_.R), T64(s_.t)
+    # the drawn points of every shot: where in the picture, depth, how squarely seen, where in head space, normal
+    fcs, out = fine.skin()[0].long(), []
+    for i in range(F.N):
+        V = T64(fine.posed(s_, i, Pp[i].cpu().numpy()))
+        C = V @ F.R[i].T + F.t[i]
+        n = normals(V[None], fcs)[0]
+        face = -((n @ F.R[i].T) * C).sum(1) / C.norm(dim=1)
+        q = float(s_.f[i]) * C[:, :2] / C[:, 2:] + T64(s_.pp[i]) + fine.points(dd[i].contiguous())
+        out.append(torch.cat([q, C[:, 2:], face[:, None], V, n], 1).float())
+    return d, M, F, s, out, Pp
 
 
 def norm_(x, o, sg):
@@ -294,7 +306,7 @@ def flow_one(a):
 
 def realign(S, FL, mean, seen, Sh):
     """Draw the common skin in every frame, in that frame's light, and measure what shift would bring the photo onto it."""
-    d, M, F, s, q, z, nr, fc, Pp = S
+    d, M, F, s, seen_, Pp = S
     fcs, uvf, uv0 = fine.skin()
     tx = torch.cat([mean, seen[None].float()])[None].permute(0, 2, 3, 1).contiguous()
     yy, xx = torch.meshgrid(*[(torch.arange(RES, device="cuda") + .5) / RES * 2 - 1] * 2, indexing="ij")
@@ -302,7 +314,7 @@ def realign(S, FL, mean, seen, Sh):
 
     def job(i):
         im, k = native(d.sub, str(d.names[s[i]]))
-        v = fine.points(torch.cat([q[i], z[i][:, None], fc[i][:, None]], 1))
+        v = seen_[i][:, :4]
         r, _ = dr.rasterize(gl(), clip_of(v[:, :2], v[:, 2]), fcs, (RES, RES))
         uv, _ = dr.interpolate(uv0[None].contiguous(), r, uvf)
         n, _ = dr.interpolate(v[None, :, 3:].contiguous(), r, fcs)
@@ -341,20 +353,16 @@ def inner_lip_colour(m):
     """The strip of lip that faces into the mouth is never seen cleanly (teeth, a microphone): it gets the lower lip's own colour.
     Where the lips touch they lie in deep shade, and divided by the little light there the skin comes out glaring: no part of
     the rim may be lighter than the open lip. Only the broad glow is taken away: the lines of the lips stay."""
-    M = Model(MP)
-    F = F0[(F0 < 3931).all(1)]
-    ring = np.full(len(M.v), 99)
-    ring[LOOP] = 0
-    for k in range(1, 9):
-        new = np.unique(F[(ring[F] == k - 1).any(1)])
-        ring[new[ring[new] == 99]] = k
+    # rings about the inside of the mouth, as wide as the head model's triangles are there
+    F, uvf, uv = fine.skin()
+    Y, sock = fine.rest(V0), fine.parts("sock") > 0
+    ring = np.where(sock, 0, cKDTree(Y[sock]).query(Y)[0] * 1e3 / RING)
     T = m["log"].shape[0]
-    keep = M.use[M.faces].all(1)
-    uv = torch.cat([M.uv * 2 - 1, torch.zeros_like(M.uv[:, :1]), torch.ones_like(M.uv[:, :1])], 1)[None].contiguous()
-    r, _ = dr.rasterize(gl(), uv, M.uvf[keep].contiguous(), (T, T))
-    low = (M.wj.cpu().numpy() > .5).astype(float)
+    uv = torch.cat([uv * 2 - 1, torch.zeros_like(uv[:, :1]), torch.ones_like(uv[:, :1])], 1)[None].contiguous()
+    r, _ = dr.rasterize(gl(), uv, uvf, (T, T))
+    low = (fine.points(np.load(MP)["jaw_weight"][:, None].astype(float))[:, 0] > .5).astype(float)
     o, _ = dr.interpolate(cu(np.c_[np.interp(ring, [0, 2.6, 3.6], [1, 1, 0]), ring, low])[None].contiguous(), r,
-        M.faces.int()[keep].contiguous())
+        F)
     o, on, L = o[0].cpu().numpy(), (r[0, ..., 3] > 0).cpu().numpy(), m["log"].astype(np.float32)
     lip = on & (o[..., 1] > 5) & (o[..., 1] < 7.5) & (o[..., 2] > .8)
     own = np.median(L[lip], 0)
@@ -365,13 +373,41 @@ def inner_lip_colour(m):
     return dict(m, log=((L - over[..., None]) * (1 - w) + (own - .3) * w).astype(np.float16))
 
 
+def lid_rim_colour(m, away=(1.5, 4.), rim=(.7, 1.6)):
+    """The edge of a lid and the lining behind it are hardly ever seen, and never without the white of the eye or deep shade: the
+    lining gets the colour the lid has beside it (away: from how far to how far off the edge, mm), and up to rim (mm: wholly,
+    no longer) from the lining nothing is lighter than that."""
+    F, uvf, uv = fine.skin()
+    n, L = int(F.max()) + 1, m["log"].astype(np.float32)
+    T, Y, inside = L.shape[0], fine.rest(V0)[:n] * 1e3, fine.parts("socket")[:n] > 0
+    off = cKDTree(Y[inside]).query(Y)[0]
+    at = np.zeros((n, 2))
+    at[F.cpu().numpy().ravel()] = uv.cpu().numpy()[uvf.cpu().numpy().ravel()] * T
+    x, y = at.astype(int).clip(0, T - 1).T
+    lid = np.flatnonzero((off > away[0]) & (off < away[1]) & m["seen"][y, x])
+    near = np.flatnonzero(off < 2 * rim[1])
+    own = np.zeros((n, 3))
+    own[near] = np.median(L[y, x][lid[cKDTree(Y[lid]).query(Y[near], k=25)[1]]], 1)
+    pos = torch.cat([uv * 2 - 1, torch.zeros_like(uv[:, :1]), torch.ones_like(uv[:, :1])], 1)[None].contiguous()
+    r, _ = dr.rasterize(gl(), pos, uvf, (T, T))
+    o, _ = dr.interpolate(cu(np.c_[own, inside, np.interp(off, rim, [1, 0])])[None].contiguous(), r, F)
+    on, o = (r[0, ..., 3:] > 0).cpu().numpy(), o[0].cpu().numpy()
+    own, w, near = o[..., :3], o[..., 3:4] * on, o[..., 4:] * on
+    L = L - np.maximum(L - own, 0) * near
+    L = L * (1 - w) + own * w
+    d, (y, x) = distance_transform_edt(~on[..., 0], return_indices=True)            # drawing also reads the pixels beside those faces
+    beside = (d > 0) & (d < 4) & (np.maximum(w, near)[y, x, 0] > 0)
+    L[beside] = L[y, x][beside]
+    return dict(m, log=L.astype(np.float16))
+
+
 def bake_skin(sub, name, tag, rounds=3):
     """skin_<name><tag>.npz: log colour (2048,2048,3), where it was seen, which shot gave the detail."""
     S, FL = setup(sub, name), None
     for k in range(rounds):
         FL = realign(S, FL, *bake(S, FL, 1024, final=False))
         torch.cuda.empty_cache()
-    m = inner_lip_colour(bake(S, FL))
+    m = lid_rim_colour(inner_lip_colour(bake(S, FL)))
     H = S[0].H
     np.savez(H / f"skin_{name}{tag}.npz", **m)
     x = (np.exp(m["log"].astype(np.float32)) - EPS).clip(0, 1.5)

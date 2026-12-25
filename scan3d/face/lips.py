@@ -1,4 +1,5 @@
-"""Opens and closes each shot's mouth until the drawn lip edges run where the lip labels end."""
+"""Opens and closes each shot's mouth until the drawn lip edges run where the lip labels end: both edges that face each other, and where the
+lower lip ends below, as lips get thin when a mouth is torn open."""
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -10,6 +11,9 @@ from ..facefit import Model, expm, normals
 from .common import EPS, F0, LOOP, MP, State, T64, gl, lin
 
 
+CHIN = .15                                           # what the jaw's skin, as first found, counts beside the rest of the face's
+POUT = 2.                                            # mm that lips usually come forward: one photo hardly shows it, and must not hide it
+LOW = .5                                             # what the lower end of the lower lip counts: it is no sharp edge
 TRUE = .72                                           # log brightness between lips and mouth that proves the mouth open
 
 
@@ -89,6 +93,7 @@ class Lips:
     STEP = np.arange(-38, 38, .2)
 
     def __init__(self, st, E, M):
+        self.own = None
         self.st, self.M = st, M
         self.X, self.J = T64(st.X), T64(E["J"])
         self.e, self.jaw = T64(E["e"]), T64(E["jaw"])
@@ -127,14 +132,14 @@ class Lips:
             None] + self.n[:, None, None] * (t[None] * (self.tilt / self.mm)[:, None])[:, None, :, None]
 
     def seen(self, pts):
-        """Where the labels end: height (steps index) of the upper lip's lower edge and the lower lip's upper edge, nan if hidden
-        or cut by something in front."""
+        """Where the labels end: height (steps index) of the upper lip's lower edge, the lower lip's upper and its lower edge, nan if
+        hidden or cut by something in front."""
         p = pts.round().long().cpu().numpy()
         N, K, T = p.shape[:3]
         ok = ((p >= 0) & (p < 512)).all(3)
         p = p.clip(0, 511)
         L = np.where(ok, self.lab[np.arange(N)[:, None, None], p[..., 1], p[..., 0]], 255)
-        out = np.full((N, K, 2), np.nan)
+        out = np.full((N, K, 3), np.nan)
         inside = np.isin(L, (26, 27, 28))
         reach = 6
         for i in range(N):
@@ -149,10 +154,12 @@ class Lips:
                     b = l[D[-1] + 1:D[-1] + 1 + reach]
                     if np.isin(b, (25, 26, 27, 28)).mean() > .5:
                         out[i, k, 1] = D[-1]
+                        if D[0] > reach and (l[D[0] - reach:D[0]] == 3).mean() > .7:
+                            out[i, k, 2] = D[0]
         return out
 
     def drawn(self, P, pts):
-        """The same two edges in the drawing, with the triangle and corner weights of each."""
+        """The same edges in the drawing, with the triangle and corner weights of each."""
         V = torch.cat([P, throat(P)], 1)
         q, C = self.pix(V)
         r, _ = dr.rasterize(self.gl, clip(q, C[..., 2]), self.F, (1024, 1024))
@@ -163,9 +170,9 @@ class Lips:
         w = torch.stack([b[..., 0], b[..., 1], 1 - b[..., 0] - b[..., 1]], -1).cpu().numpy()
         hole = (f >= self.ns)
         N, K, T = f.shape
-        e = np.full((N, K, 2), np.nan)
-        tri = np.zeros((N, K, 2, 3), int)
-        ba = np.zeros((N, K, 2, 3))
+        e = np.full((N, K, 3), np.nan)
+        tri = np.zeros((N, K, 3, 3), int)
+        ba = np.zeros((N, K, 3, 3))
         Fn = self.F.cpu().numpy()
         for a in range(N):
             for k in range(K):
@@ -180,6 +187,13 @@ class Lips:
                         e[a, k, j] = m
                         tri[a, k, j] = Fn[f[a, k, m]]
                         ba[a, k, j] = w[a, k, m]
+                if self.own is not None and lo > 8:
+                    g = f[a, k, :lo]
+                    v = np.where((g >= 0) & (g < self.ns), (self.own[Fn[g.clip(0)]] * w[a, k, :lo]).sum(1), np.nan)
+                    on = np.flatnonzero(v < .5)
+                    if len(on) and on[-1] + 1 < lo and v[on[-1] + 1] >= .5:
+                        m = on[-1] + 1
+                        e[a, k, 2], tri[a, k, 2], ba[a, k, 2] = m, Fn[g[m]], w[a, k, m]
         return e, tri, ba, V
 
     def step(self):
@@ -194,7 +208,7 @@ class Lips:
         u, l = self.up.cpu().numpy(), self.lo.cpu().numpy()
         n, a = self.n.cpu().numpy(), self.a.cpu().numpy()
         col = ((self.COLS[None] * (self.side / self.mm).cpu().numpy()[:, None]))
-        shut = np.isnan(e).all(2)
+        shut = np.isnan(e[..., :2]).all(2)
         # mouth shut in the drawing: the facing lip points stand in for the edge
         for i in range(N):
             x = (q_[i, u] + q_[i, l]) / 2 - c[i].cpu().numpy()
@@ -212,8 +226,10 @@ class Lips:
         good = ~np.isnan(r)
         miss = np.abs(r[good])
         gap = lambda x: np.nanmedian(np.where(np.abs(self.COLS)[None] <= 6, x[..., 0] - x[..., 1], np.nan), 1) * .2
-        self.stat = (np.median(miss), np.percentile(miss, 90), gap(np.where(np.isnan(z).any(2, keepdims=True), np.nan,
-            z)), gap(np.where(np.isnan(z).any(2, keepdims=True), np.nan, e)), good)
+        part = np.isnan(z[..., :2]).any(2, keepdims=True)
+        low = np.abs(r[..., 2][good[..., 2]])
+        self.stat = (np.median(miss), np.percentile(miss, 90), gap(np.where(part, np.nan, z)), gap(np.where(part, np.nan, e)),
+            np.median(low) if len(low) else np.nan)
         self.miss = r
         A = self.M.wj[None, :, None, None] * expm(self.jaw)[:, None] + (1
             - self.M.wj[None, :, None, None]) * torch.eye(3, device="cuda", dtype=torch.float64)
@@ -242,6 +258,7 @@ class Lips:
         B = torch.where(g[..., None], B, torch.zeros_like(B))
         y = T64(np.nan_to_num(r).reshape(N, -1))
         W = g / (1 + (y / 6) ** 2) * (30 / g.sum(1, keepdim=True).clamp_min(12)) / .4 ** 2
+        W = W * T64([1, 1, LOW]).repeat(y.shape[1] // 3)
         k = self.keep
         B2 = rows(k[None, :, None].expand(N, -1, 1), T64(np.ones((N, len(k), 1)))) * self.mm[:, None, None, None]
         y2 = (self.q0[:, k] - q[:, k]) * self.mm[:, None, None]
@@ -262,8 +279,12 @@ class Lips:
         pr = torch.cat([torch.full((K,), 1 / 1.5 ** 2, device="cuda", dtype=torch.float64),
             T64([1 / .3 ** 2, 1 / .03 ** 2, 1 / .03 ** 2])])
         x = torch.cat([self.e, self.jaw - self.jaw0], 1)
+        out = self.M.E[self.rim, 2] * 1e3 / POUT
+        out = out.T @ out * (30 / len(self.rim))
         H = H + torch.diag(pr)
+        H[:, :K, :K] += out
         G = G - pr * x
+        G[:, :K] -= (self.e - self.e0) @ out
         d = torch.linalg.solve(H, G)
         d = d * (3 / d[:, :K].abs().amax(1, keepdim=True).clamp_min(3))
         self.sure = ((g.sum(1) >= 8) | torch.tensor(self.shut, device='cuda')) & (self.kw.sum(1)
@@ -272,8 +293,41 @@ class Lips:
         self.e = self.e + d[:, :K]
         self.jaw = self.jaw + d[:, K:]
 
+    def lip_end(self, P):
+        """Where on the head at rest this person's lower lip ends below, mm across and height (k,2): what lies under the ends of the labels
+        with the heads at P, mouths as open as they should be. None if hardly ever seen."""
+        q, C = self.pix(P)
+        pts = self.lines((q[:, self.up].mean(1) + q[:, self.lo].mean(1)) / 2)
+        z = self.seen(pts)[..., 2]
+        # a mouth torn open pulls the lip thin: those say less where it ends
+        jaw = self.jaw.norm(dim=1).cpu().numpy()
+        use = self.done.cpu().numpy() & np.isfinite(z).any(1)
+        if use.sum() < 5:
+            return None
+        i, k = np.nonzero(np.isfinite(z) & (use & (jaw <= np.median(jaw[use])))[:, None])
+        r, _ = dr.rasterize(self.gl, clip(q, C[..., 2]), self.F[:self.ns].contiguous(), (1024, 1024))
+        p = (pts * 2 + .5).round().long().clamp(0, 1023)[i, k, z[i, k].astype(int)]
+        b = r[torch.tensor(i, device="cuda"), p[:, 1], p[:, 0]]
+        on = b[:, 3] > 0
+        w = torch.stack([b[:, 0], b[:, 1], 1 - b[:, 0] - b[:, 1]], 1)[on].double()
+        a = (self.X[self.F[(b[on, 3] - 1).long()].long()] * w[..., None]).sum(1).cpu().numpy() * 1e3
+        low = a[:, 1] < float(self.X[self.lo, 1].mean()) * 1e3 - 2
+        a = a[low]
+        x = np.arange(-20, 20.1, 4)
+        end = [(c, np.median(a[near, 1])) for c in x for near in [np.abs(a[:, 0] - c) < 3] if near.sum() >= 5]
+        return np.array(end) if len(end) >= 3 else None
+
+    def know(self, end):
+        """end: see lip_end; from now on it counts where the lower lip ends."""
+        if end is not None:
+            X = self.X.cpu().numpy() * 1e3
+            own = .5 + (X[:, 1] - np.interp(X[:, 0], *end.T)) / 40
+            own[(X[:, 0] < end[0, 0] - 3) | (X[:, 0] > end[-1, 0] + 3)] = np.nan
+            self.own = np.append(own, np.full(len(LOOP) * len(RINGS) + 1, np.nan))
+
     def run(self, n=8, log=print):
         self.q0, C = self.pix(self.P0)
+        self.rim = torch.unique(torch.cat([self.up, self.lo]))
         self.near = torch.nonzero(self.X[self.up, 0].abs() < .021)[:, 0]
         lp = self.X[torch.cat([self.up, self.lo])]
         far = torch.cdist(self.X, lp).min(1).values
@@ -283,16 +337,17 @@ class Lips:
         nn = torch.einsum("nij,nvj->nvi", self.R, normals(self.P0, self.M.faces))
         fc = -(nn * C).sum(2) / C.norm(dim=2)
         self.kw = (fc[:, self.keep] > .2).double() * ((far[self.keep] - .010) / .012).clamp(.05, 1)
-        P, _ = self.pose(self.e, self.jaw)
+        self.kw = self.kw * torch.where(self.M.wj[self.keep] > .5, CHIN, 1.)
+        P, _ = self.pose(self.e0, self.jaw0)
         log("  posed again to within mm", round(float((P - self.P0).abs().max()) * 1e3, 4))
         for k in range(n + 1):
             e_, j_ = self.e.clone(), self.jaw.clone()
             self.step()
-            m, p, a, b, g = self.stat
+            m, p, a, b, low = self.stat
             ok = ~np.isnan(a) & ~np.isnan(b)
             if k in (0, 2, n):
                 log(f"  round {k}: lip edges off by {m:.2f} mm typically, {p:.2f} at the 90th percentile; opening off by "
-                    f"{np.median(np.abs(a - b)[ok]):.2f} mm")
+                    f"{np.median(np.abs(a - b)[ok]):.2f} mm, end of the lower lip by {low:.2f}")
         self.e, self.jaw = e_, j_
         P, _ = self.pose(self.e, self.jaw)
         q, _ = self.pix(P)
@@ -324,7 +379,7 @@ def inner_lip(rings=3):
 
 def fit_lips(sub):
     """Corrects jaw and expression in eyestate_fit.npz and eyestate_held.npz."""
-    M = Model(MP)
+    M, end = Model(MP), None
     for tag in ("fit", "held"):
         st = State(sub, tag, brows=False)            # its heads are saved again
         f = st.H / f"eyestate_{tag}.npz"
@@ -332,6 +387,10 @@ def fit_lips(sub):
         print(tag)
         L = Lips(st, E, M)
         P = L.run()
+        end = L.lip_end(P) if tag == "fit" else end
+        if end is not None:
+            L.know(end)
+            P = L.run()
         E.update(P=P.cpu().numpy().astype(np.float32), e=L.e.cpu().numpy(), jaw=L.jaw.cpu().numpy(),
             lips_ok=L.done.cpu().numpy())
         np.savez(f, **E)

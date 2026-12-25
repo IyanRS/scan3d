@@ -20,7 +20,7 @@ class Shots:
     """Upright pictures of the mouth, 62 mm wide, with what may be compared."""
     def __init__(self, sub, tag):
         st = State(sub, tag)
-        E = np.load(st.H / f"eyestate_{tag}.npz")
+        E = st.mouth()
         M = Model(MP)
         LAB, shut_ = labels(st)
         up, lo = (x.cpu().numpy() for x in M.lips)
@@ -29,7 +29,7 @@ class Shots:
         mm = st.mm("L")
         self.lipz = st.X[np.r_[up, lo]][:, 2].max()
         self.jaw = E["jaw"]
-        self.J = E["J"]
+        self.J, self.slide = E["J"], E["slide"]
         G = np.arange(N_)
         xx, yy = np.meshgrid(G, G)
         self.ids, self.A, I_, K_, Q_ = [], [], [], [], []
@@ -85,7 +85,7 @@ class Shots:
         self.f, self.pp = T32(st.f[self.ids]), T32(st.pp[self.ids])
         self.jaw = self.jaw[self.ids]
         self.turn(np.zeros(len(self.ids)))
-        self.Jt = T32(self.J)
+        self.Jt, self.slide = T32(self.J), T32(self.slide[self.ids])
         self.gl = gl()
         self.P = T32(st.P[self.ids])
         F = F0[(F0 < 3931).all(1)]
@@ -138,7 +138,7 @@ class Shots:
 
     def posed(self, V, J):
         v = T32(V)
-        w = torch.einsum("nij,vj->nvi", self.Rj, v - self.Jt) + self.Jt
+        w = torch.einsum("nij,vj->nvi", self.Rj, v - self.Jt) + self.Jt + self.slide[:, None]
         u = v[~torch.tensor(J, device="cuda")]
         pv = torch.stack([u[:, 0].mean(), u[:, 1].min(), u[:, 2].max()])
         w2 = torch.einsum("nij,vj->nvi", self.Ru, v - pv) + pv + self.uy[:, None]

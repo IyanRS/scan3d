@@ -14,7 +14,7 @@ from scipy.spatial import cKDTree
 from ..facefit import normals
 from . import fine
 from .brows import places
-from .common import BALL, KP_BROW, cu, enc, gl, lin
+from .common import BALL, EPS, KP_BROW, cu, enc, gl, lin
 from .shade import smoother
 
 COUNT = 60000                                        # points on the head, and again on the face alone
@@ -30,6 +30,10 @@ DARK = .5                                            # log: hair on a face is at
 PATCH = .5, 1.                                       # cm2, log: smaller spots, or lighter in their darkest fifth, are stubble or shadow
 # single hairs of a brow or beard are drawn darker than the skin map has it there, what is between them lighter
 HAIRS, UNDER = .85, 1.06
+UNDER_LONG = .5                                      # and between long hairs, against their own colour
+THICK = 3.                                           # mm from the hairline: from there on no skin shows through
+LIGHTEST = .8                                        # sd: the most a lock is lighter than the usual one
+LOCKS = 7., 2.5                                      # mm: how wide locks of hair are, and the finer ones they are made of
 COVER = .25, .8                                      # share of hair in a colour from which there is some, and from which it is dense
 
 
@@ -41,7 +45,7 @@ class Spots:
     """Points even over faces (rows of p.fc) of painter p's resting head, which stay on the skin however it moves."""
 
     def __init__(self, p, rows, n=COUNT, seed=0):
-        X, rng = fine.points(p.s.X), np.random.default_rng(seed)
+        X, rng = fine.rest(p.s.X), np.random.default_rng(seed)
         F = p.fc.cpu().numpy()[rows]
         a = np.linalg.norm(np.cross(X[F[:, 1]] - X[F[:, 0]], X[F[:, 2]] - X[F[:, 0]]), axis=1) / 2
         k = rng.choice(len(F), n, p=a / a.sum())
@@ -68,12 +72,11 @@ class Spots:
         return S
 
     def at(self, V):
-        """Where the points are, or what they have, V given for the points of the head model or the fine ones."""
-        return (fine.points(V)[self.F] * self.b[:, :, None]).sum(1)
+        """Where the points are, or what they have, V given for the drawn points."""
+        return (V[self.F] * self.b[:, :, None]).sum(1)
 
     def frames(self, V):
         """Axes (n,3,3) of each point's piece of skin on head V."""
-        V = fine.points(V)
         a, b, c = (V[self.F[:, k]] for k in range(3))
         z = unit(np.cross(b - a, c - a))
         x = unit(b - a)
@@ -139,7 +142,8 @@ def look(p, S, kind, on=None):
     votes, T, off = np.zeros((n, 3)), np.zeros((n, 3, 3)), []
     for i in range(s.N):
         L, mm = label[i], s.mm("L")[i]
-        V, nr = S.at(p.P2[i]), unit(S.at(p.nr[i].cpu().numpy()))
+        Y, _, n_ = (v.cpu().numpy() for v in p.finer(i))
+        V, nr = S.at(Y), unit(S.at(n_))
         C = V @ s.R[i].T + s.t[i]
         q = s.f[i] * C[:, :2] / C[:, 2:] + s.pp[i]
         nc, ray = nr @ s.R[i].T, unit(C)
@@ -223,7 +227,7 @@ def face_hair(p, tex, lips=None):
     share of votes that they are lips."""
     X, F = p.s.X, p.fc.cpu().numpy()
     mid = (X[slice(*BALL["L"])].mean(0) + X[slice(*BALL["R"])].mean(0)) / 2
-    m = fine.points(X)[F].mean(1) - mid
+    m = fine.rest(X)[F].mean(1) - mid
     S = Spots(p, np.flatnonzero(~p.isey.cpu().numpy() & (m[:, 2] > -.075) & (m[:, 1] < .05)))
     q = (S.Q - mid) * 1e3
     x, y = np.abs(q[:, 0]), q[:, 1]
@@ -286,7 +290,7 @@ def bare(p, tex, parts):
     v = torch.cat([v, torch.zeros_like(v[:, :1]), torch.ones_like(v[:, :1])], 1)[None].contiguous()
     r, _ = dr.rasterize(gl(), v, p.uvf, (T, T))
     # the corners of the map have places of their own, so each face gets its corners written out
-    X = fine.points(cu(p.s.X))[p.fc.long()].reshape(-1, 3)
+    X = cu(fine.rest(p.s.X))[p.fc.long()].reshape(-1, 3)
     P, _ = dr.interpolate(X[None].contiguous(), r, torch.arange(len(X), device="cuda", dtype=torch.int32).reshape(-1, 3))
     on = (r[0, ..., 3] > 0) & ~p.isey[(r[0, ..., 3] - 1).long().clamp_min(0)]
     y, x = (a.cpu().numpy() for a in torch.nonzero(on, as_tuple=True))
@@ -312,6 +316,24 @@ def bare(p, tex, parts):
             w = np.maximum(w[:, 0], far * np.clip((to - tex[y[ok], x[ok]]).mean(1) / .06, 0, 1))[:, None]
         tex[y[ok], x[ok]] = tex[y[ok], x[ok]] * (1 - w) + to * w
     return tex
+
+
+def locks(root, seed=2):
+    """How much lighter each strand is by the lock it lies in (sd 1), from the strands' roots (n,3): a lock is lit as one, and dark where
+    it ends. That is what one sees of hair from afar; single hairs are too fine."""
+    rng, out = np.random.default_rng(seed), np.zeros(len(root))
+    tree = cKDTree(root)
+    for mm in LOCKS:
+        # as many as fit side by side: strands within reach of a strand tell how dense they are
+        many = np.median(tree.query_ball_point(root[:: max(len(root) // 500, 1)], mm * 1e-3, return_length=True)) / np.pi
+        at = rng.choice(len(root), max(int(len(root) / max(many, 1)), 1), replace=False)
+        d, of = cKDTree(root[at]).query(root)
+        d = (d / (mm * 1e-3)).clip(0, 1.2)
+        v = .7 * rng.normal(size=len(at))[of] - 1.6 * d ** 2
+        out += (v - v.mean()) / (v.std() + 1e-9)
+    # no lock is far lighter than the rest: a few white streaks would read as grey hair
+    out = np.minimum(out / (out.std() + 1e-9), LIGHTEST)
+    return (out - out.mean()) / (out.std() + 1e-9)
 
 
 def grow(S, g, loose=1., seed=0):
@@ -399,10 +421,15 @@ class Hair:
         self.at = torch.tensor(np.concatenate([j + b for j, b in zip(place, first)]), device="cuda")
         self.deep, self.colour = cu(np.concatenate(deep))[:, None], cu(np.concatenate(colour))
         self.each = cu(np.random.default_rng(1).normal(-.04, .28, self.n))[:, None].expand(self.n, k).reshape(-1, 1)
-        self.toned()
+        self.locks, self.clump = cu(np.concatenate([locks(q[2][0][:, 0]) if q[1]["kind"]["head"] else np.zeros(len(q[2][0]))
+            for q in self.parts]))[:, None].expand(self.n, k).reshape(-1, 1), 0.
+        self.gain = 1.
+        self.thick = cu(np.concatenate([(q[1]["inside"][j] / THICK).clip(0, 1) if q[1]["kind"]["head"] else np.zeros(len(j))
+            for q, j in zip(self.parts, place)]))[:, None]
         a = (torch.arange(self.n, device="cuda")[:, None] * k + torch.arange(k - 1, device="cuda")).reshape(-1) * 2
         rows = lambda v: torch.cat([torch.full((len(q[2][0]) * k,), float(v(q[1]["kind"])), device="cuda") for q in self.parts])
         self.width, self.fur, self.gloss = (rows(v)[:, None] for v in (lambda d: d["width"], lambda d: not d["head"], lambda d: d["shine"]))
+        self.toned()
         self.F = torch.stack([torch.stack([a, a + 1, a + 2], 1), torch.stack([a + 1, a + 3, a + 2], 1)], 1).reshape(-1, 3).int()
 
     def posed(self, p, i):
@@ -444,11 +471,11 @@ class Hair:
         on = torch.nonzero(x.amax(1) > 1e-3 * x.max())[:, 0]
         c, g = self.colour, self.colour.mean(1, keepdim=True) * self.shine * self.tint * self.gloss
         got = [(a @ x[on], b @ x[on]) for a, b in self.answers(p, i, block, on, P, Q, n)]
-        return (torch.cat([a for a, _ in got]) * c + torch.cat([b for _, b in got]) * g) * self.own
+        return (torch.cat([a for a, _ in got]) * c + torch.cat([b for _, b in got]) * g * self.glossy) * self.own
 
     def cast(self, p, i, box, N, P):
         """Strands P and the head drawn at N pixels: the rasterizer's answer, faces, how many points are the head's, and how much of the
-        pixels it is drawn on each strand point really covers (short hair only: long hair lies in many layers)."""
+        pixels it is drawn on each strand point really covers: all of them where hair lies in many layers."""
         s = p.s
         C = P @ cu(s.R[i]).T + cu(s.t[i])
         z = C[:, 2]
@@ -466,7 +493,7 @@ class Hair:
         dz = (Z - Z.min()) / (Z.max() - Z.min()) * 1.6 - .8
         F = torch.cat([p.fc, self.F + len(H)]).contiguous()
         r, _ = dr.rasterize(gl(), torch.stack([U[:, 0] * Z, U[:, 1] * Z, dz * Z, Z], 1)[None].contiguous(), F, (N, N))
-        return r, F, len(H), torch.where(self.fur > 0, true / half, 1.)
+        return r, F, len(H), true / half * (1 - self.thick) + self.thick
 
     def seen(self, p, i, sun, im=None, size=160):
         """The hair's pixels in a shot at size pixels: strand point in front (m,), what the photo has there (m,3), answers to every
@@ -620,7 +647,9 @@ class Hair:
 
     def toned(self, tone=None):
         self.tone = tone
-        self.own = self.each.exp()
+        lock = lambda f: (lambda v: v / v.mean())((f * self.clump * self.locks).exp())
+        self.own = self.each.exp() * lock(1.) * torch.where(self.fur > 0, 1., self.gain)
+        self.glossy = lock(2.)                       # shine shows locks more than colour does
         for a, (q, j) in enumerate(zip(self.parts, self.place)):
             if tone is not None and q[1]["kind"]["head"]:
                 at = sum(len(o) for o in self.off[:a])
@@ -669,7 +698,8 @@ class Hair:
             j = j.clip(max=len(S.Q) - 1)
             w = np.clip((g["inside"][j] + 1) / 9, 0, 1)
             w = cu(w * w * (3 - 2 * w) * np.isfinite(d))[:, None]
-            under = sun[0].shade(cu(S.at(p.P2[i])[j]), cu(unit(S.at(p.nr[i].cpu().numpy()))[j]), sun[1]).exp() * cu(c) * .5
+            Y, _, m = (v.cpu().numpy() for v in p.finer(i))
+            under = sun[0].shade(cu(S.at(Y)[j]), cu(unit(S.at(m))[j]), sun[1]).exp() * cu(c) * UNDER_LONG
             base[q] = base[q] * (1 - w) + under * w
         y = base * (1 - y[..., 3:]) + y[..., :3]
         return (enc(y.clamp(0, 1).cpu().numpy()) * 255).clip(0, 255).astype(np.uint8)[..., ::-1].copy()
@@ -697,6 +727,47 @@ def waves(p, h, shots, suns, size=768):
     return np.array(out).reshape(-1, 2)
 
 
+def patterns(p, h, i, light, size=640):
+    """Head hair of shot i drawn against its photo: how much lighter (log), and how strong its pattern finer than 2 mm and that of 2 to
+    10 mm is (1 = as in the photo); None if too little shows."""
+    label, hair_, *_ = labels(p.s)
+    im, kn = p.s.native(i)
+    mm = p.s.mm("L")[i]
+    px = size / 512 / mm
+    d = h.draw(p, i, (0, 0, 512), size, None, light, ss=2)
+    m = cv2.resize((label[i] == hair_).astype(np.uint8), (size, size), interpolation=cv2.INTER_NEAREST)
+    m = cv2.erode(m & (d.max(2) > 0).astype(np.uint8), np.ones((int(4 * px) | 1,) * 2)) > 0
+    if m.sum() < 1500:
+        return None
+    blur = lambda v, r: cv2.GaussianBlur(v, (0, 0), max(r, .1))
+    photo = np.log(lin(cv2.resize(im, (size, size), interpolation=cv2.INTER_AREA) / 255.) + EPS).mean(2).astype(np.float32)
+    # the drawing as blurred as the photo is
+    drawn = np.log(blur(lin(d / 255.).astype(np.float32), .6 * max(size / 512 / kn, 1)) + EPS).mean(2)
+    f = lambda v: ((v - blur(v, px))[m].std(), (blur(v, px) - blur(v, 5 * px))[m].std())
+    return np.r_[np.median(drawn[m]) - np.median(photo[m]), np.array(f(drawn)) / np.maximum(f(photo), 1e-3)]
+
+
+def settle(p, h, suns):
+    """How much locks of hair stand out, and how light it is, so that finished drawings look like the photos of shots suns."""
+    lights, found = {i: h.light(p, i, x) for i, x in suns.items()}, []
+    for h.clump in (0., .3, .6, .9):
+        h.toned(h.tone)
+        r = [q for q in (patterns(p, h, i, x) for i, x in lights.items()) if q is not None]
+        if len(r) < 2:
+            h.clump = .6                             # nothing tells: as most hair has it
+            h.toned(h.tone)
+            return
+        found.append((h.clump, *np.median(r, 0)))
+    f = np.array(found)
+    miss = np.log(f[:, 2:]).mean(1)                  # rises with the strength
+    h.clump = float(np.interp(0, np.maximum.accumulate(miss), f[:, 0]))
+    # half of what is missing: shots differ by as much as that, and hair too light looks grey
+    h.gain = float(np.exp(-.5 * np.interp(h.clump, f[:, 0], f[:, 1])).clip(.6, 1.6))
+    h.toned(h.tone)
+    print(f"locks of hair stand out by {h.clump:.2f}, {h.gain:.2f} times as light as single photos of it had it; patterns fine and coarse, "
+        "drawn against photos: " + "; ".join(f"{a:g}: {b:.2f} {c:.2f}" for a, _, b, c in found))
+
+
 def make(sub, fit="face", skin="", shots=36):
     """Finds the hair of a person and writes it to groom.npz, with the skin map without hair."""
     from .paint import Painter
@@ -717,13 +788,16 @@ def make(sub, fit="face", skin="", shots=36):
         h = Hair([(*q, grow(*q, loose=loose if q[1]["kind"]["head"] else .4), np.full(3, .02)) for q in parts])
         w = waves(p, h, sharp, suns) if parts[0][1]["kind"]["head"] else []
         best.append((abs(np.median(w[:, 1] - w[:, 0])) if len(w) else abs(loose - .8), loose, h, np.median(w, 0) if len(w) else None))
-    # noise makes lines waver too; where no drawing comes near the photos they do not tell, and the usual is taken
+    # noise makes lines waver too; where no drawing comes near the photos they do not tell, and the least is taken
     told = len(best) < 2 or any(b[3] is not None and b[3][1] >= .85 * b[3][0] for b in best)
-    _, loose, h, _ = min(best, key=lambda b: b[0]) if told else best[1]
+    _, loose, h, _ = min(best, key=lambda b: b[0]) if told else best[0]
     print(f"tufts wave {loose:g} (photos, drawn: " + "; ".join(f"{b[1]:g}: {b[3][0]:.3f} {b[3][1]:.3f}" for b in best
         if b[3] is not None) + ")")
     h.match(p, range(0, p.s.N, max(1, p.s.N // shots)))
-    out = dict(n=len(h.parts), shine=h.shine, tint=h.tint.cpu().numpy(), log=tex.astype(np.float16), loose=loose)
+    if h.parts[0][1]["kind"]["head"]:
+        settle(p, h, suns)
+    out = dict(n=len(h.parts), clump=h.clump, gain=h.gain, shine=h.shine, tint=h.tint.cpu().numpy(), log=tex.astype(np.float16),
+        loose=loose)
     for a, (S, g, (P, d, j), c) in enumerate(h.parts):
         out.update({f"{a}_{k}": getattr(S, k) for k in S.KEEP}, **{f"{a}_g_{k}": v for k, v in g.items() if k != "kind"})
         out.update({f"{a}_head": g["kind"]["head"], f"{a}_P": P, f"{a}_deep": d, f"{a}_place": j, f"{a}_colour": c})
@@ -744,6 +818,7 @@ def load(H):
     h = Hair(parts)
     h.paint([q[3] for q in parts], z["shine"])
     h.tint = cu(z["tint"])
+    h.clump, h.gain = float(z.get("clump", 0)), float(z.get("gain", 1))
     h.toned(z.get("tone"))
     return h, z["log"].astype(np.float32)
 

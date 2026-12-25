@@ -7,9 +7,12 @@ from .common import BALL, CURVE, KP_LO, KP_UP, State
 
 
 MOST = 1.5                                           # mm that the drawing may move a lid to match its landmarks
+NEAR = .3                                            # mm: Rig.near for lids that are not told by landmarks
 SLIT = 1.5                                           # mm: an eye open by no more than this is shut if the other one is
 # usual size of: share of closing, tilt, bend, twist
-SD = np.array([.6, np.radians(6), np.radians(5), np.radians(5)])
+SD = np.array([.6, np.radians(6), np.radians(8), np.radians(8)])
+UNDER_BROW = .0155                                   # m above the middle of the eye that a lid pulls skin along: a brow stays where it is
+GOOD = np.radians(2)                                 # how far one landmark strays from the lid's edge: half a millimetre
 
 
 class Rig:
@@ -52,6 +55,7 @@ class Rig:
             ends = ease((px - xi + .004) / .004) * ease((xo + .004 - px) / .004)
             g["wu"], g["wl"] = np.where(near & up_, 1 - ease((ph - U) / np.radians(42)), 0) * ends, np.where(near
                 & ~up_, 1 - ease((L - ph) / np.radians(48)), 0) * ends
+            g["wu"] = g["wu"] * ease((UNDER_BROW - p[:, 1]) / .008)
             g["ids"] = np.flatnonzero(g["wu"] + g["wl"] > 1e-6)
             g["px"] = px
 
@@ -117,6 +121,21 @@ class Rig:
         return P
 
 
+def rig_of(s, gnm=None):
+    """The lids of state s. Where GNM found the expressions, an eye a little open is just that: its lids are no landmarks."""
+    r = Rig(s.X)
+    if s.V is not None if gnm is None else gnm:
+        r.near, r.closed = NEAR, Rig.closed * (NEAR + .8) / (Rig.near + .8)
+    return r
+
+
+def with_lids(s, rig, c):
+    """The posed heads of state s with lid settings c."""
+    if s.V is None:
+        return rig.move(s.P, c)
+    return s.P + rig.move(s.P, c) - rig.move(s.P, s.first)                       # only what differs from how GNM has them
+
+
 def on_ball(s, rig, i, e, p, r):
     """Picture points carried to a ball of radius r about the eye: across (m), height angle."""
     c = s.C[i, BALL[e][0]:BALL[e][1]].mean(0)
@@ -128,7 +147,7 @@ def on_ball(s, rig, i, e, p, r):
     return X[:, 0], np.arctan2(X[:, 1], X[:, 2]), D > 0
 
 
-def solve(s, rig, own=None, sig=np.radians(6), rounds=6):
+def solve(s, rig, own=None, sig=GOOD, rounds=6):
     """Lid lines of every frame, and this person's own usual bend (own) if not given."""
     data = {}
     learn = own is None
